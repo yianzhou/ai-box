@@ -101,6 +101,24 @@ pub fn detect_agents() -> Vec<AgentInfo> {
     AGENTS.iter().map(detect_agent).collect()
 }
 
+#[tauri::command]
+pub fn inspect_project_config(
+    agent_id: String,
+    project_path: String,
+) -> Result<Vec<ConfigCategory>, String> {
+    let Some(spec) = AGENTS.iter().find(|spec| spec.id == agent_id) else {
+        return Err(format!("未知的 Agent：{agent_id}"));
+    };
+    let root = PathBuf::from(project_path.trim());
+    if root.as_os_str().is_empty() {
+        return Err("项目路径为空".to_string());
+    }
+    if !root.is_dir() {
+        return Err(format!("所选路径不存在或不是文件夹：{}", clean_path(&root)));
+    }
+    Ok(project_config_categories(spec, &root))
+}
+
 fn detect_agent(spec: &AgentSpec) -> AgentInfo {
     let mut installations = Vec::new();
     let mut seen = HashSet::new();
@@ -832,6 +850,225 @@ fn workbuddy_config_plan() -> Vec<CategoryPlan> {
     ]
 }
 
+fn project_config_categories(spec: &AgentSpec, root: &Path) -> Vec<ConfigCategory> {
+    let plans = match spec.id {
+        "claude-code" => claude_project_plan(root),
+        "codebuddy" => codebuddy_project_plan(root),
+        "codex" => codex_project_plan(root),
+        "antigravity" => antigravity_project_plan(root, false),
+        "antigravity-cli" => antigravity_project_plan(root, true),
+        "workbuddy" => workbuddy_project_plan(root),
+        _ => Vec::new(),
+    };
+    materialize_plan(plans)
+}
+
+fn claude_project_plan(root: &Path) -> Vec<CategoryPlan> {
+    let claude = root.join(".claude");
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "项目规则",
+            entries: vec![
+                EntryPlan::file(root.join("CLAUDE.md")),
+                EntryPlan::file(root.join("CLAUDE.local.md")),
+            ],
+        },
+        CategoryPlan {
+            kind: "rules",
+            label: "Rules",
+            entries: vec![EntryPlan::dir(claude.join("rules"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![EntryPlan::dir(claude.join("skills"))],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(root.join(".mcp.json"))],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![
+                EntryPlan::file(claude.join("settings.json")),
+                EntryPlan::file(claude.join("settings.local.json")),
+            ],
+        },
+    ]
+}
+
+fn codex_project_plan(root: &Path) -> Vec<CategoryPlan> {
+    let codex = root.join(".codex");
+    let agents_dir = root.join(".agents");
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "项目规则",
+            entries: vec![EntryPlan::file(root.join("AGENTS.md"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![
+                EntryPlan::dir(agents_dir.join("skills")),
+                EntryPlan::dir(codex.join("skills")),
+            ],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::toml_mcp(codex.join("config.toml"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![EntryPlan::dir(agents_dir.join("plugins"))],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![EntryPlan::file(codex.join("config.toml"))],
+        },
+    ]
+}
+
+fn antigravity_project_plan(root: &Path, is_cli: bool) -> Vec<CategoryPlan> {
+    let agent_dir = root.join(".agent");
+    let gemini = root.join(".gemini");
+    let agents_dir = root.join(".agents");
+
+    let mut rules = vec![EntryPlan::dir(agent_dir.join("rules"))];
+    let mut skills = vec![
+        EntryPlan::dir(agent_dir.join("skills")),
+        EntryPlan::dir(agents_dir.join("skills")),
+    ];
+    let mut settings = vec![
+        EntryPlan::file(gemini.join("settings.json")),
+        EntryPlan::file(gemini.join("config").join("config.json")),
+    ];
+
+    if is_cli {
+        let cli_dir = gemini.join("antigravity-cli");
+        rules.push(EntryPlan::dir(cli_dir.join("rules")));
+        skills.push(EntryPlan::dir(cli_dir.join("skills")));
+        settings.push(EntryPlan::file(cli_dir.join("settings.json")));
+    }
+
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "项目规则",
+            entries: vec![
+                EntryPlan::file(root.join("AGENTS.md")),
+                EntryPlan::file(root.join("GEMINI.md")),
+            ],
+        },
+        CategoryPlan {
+            kind: "rules",
+            label: "Rules",
+            entries: rules,
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: skills,
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(gemini.join("mcp_config.json"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![
+                EntryPlan::dir(agents_dir.join("plugins")),
+                EntryPlan::dir(agent_dir.join("plugins")),
+            ],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: settings,
+        },
+    ]
+}
+
+fn codebuddy_project_plan(root: &Path) -> Vec<CategoryPlan> {
+    let dir = root.join(".codebuddy");
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "项目规则",
+            entries: vec![EntryPlan::file(root.join("CODEBUDDY.md"))],
+        },
+        CategoryPlan {
+            kind: "rules",
+            label: "Rules",
+            entries: vec![EntryPlan::dir(dir.join("rules"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![EntryPlan::dir(dir.join("skills"))],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(dir.join("mcp.json"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![EntryPlan::dir(dir.join("plugins"))],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![EntryPlan::file(dir.join("settings.json"))],
+        },
+    ]
+}
+
+fn workbuddy_project_plan(root: &Path) -> Vec<CategoryPlan> {
+    let dir = root.join(".workbuddy");
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "项目规则",
+            entries: vec![EntryPlan::file(root.join("WORKBUDDY.md"))],
+        },
+        CategoryPlan {
+            kind: "memory",
+            label: "记忆",
+            entries: vec![EntryPlan::dir(dir.join("memory"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![EntryPlan::dir(dir.join("skills"))],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(dir.join("mcp.json"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![EntryPlan::dir(dir.join("plugins"))],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![EntryPlan::file(dir.join("settings.json"))],
+        },
+    ]
+}
+
 fn materialize_plan(plans: Vec<CategoryPlan>) -> Vec<ConfigCategory> {
     plans
         .into_iter()
@@ -1088,6 +1325,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reads_project_level_config_for_each_agent() {
+        let root = env::temp_dir().join(format!("ai-box-project-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".claude").join("skills").join("demo-skill")).unwrap();
+        fs::create_dir_all(root.join(".codebuddy").join("rules")).unwrap();
+        fs::create_dir_all(root.join(".workbuddy").join("memory")).unwrap();
+        fs::create_dir_all(root.join(".agents").join("plugins").join("demo-plugin")).unwrap();
+        fs::write(root.join("AGENTS.md"), "# rules\n").unwrap();
+        fs::write(root.join("CLAUDE.md"), "# rules\n").unwrap();
+        fs::write(root.join(".codebuddy").join("rules").join("style.md"), "x").unwrap();
+        fs::write(root.join(".workbuddy").join("memory").join("2026-01-01.md"), "x").unwrap();
+        fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"alpha":{"command":"a"}}}"#,
+        )
+        .unwrap();
+
+        let claude = inspect_project_config("claude-code".to_string(), clean_path(&root)).unwrap();
+        let claude_kinds: Vec<&str> = claude.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(claude_kinds, ["global-rules", "skills", "mcp"]);
+        assert_eq!(claude[1].entries[0].items, ["demo-skill"]);
+        assert_eq!(claude[2].entries[0].items, ["alpha"]);
+
+        let codebuddy = inspect_project_config("codebuddy".to_string(), clean_path(&root)).unwrap();
+        assert_eq!(codebuddy[0].label, "Rules");
+        assert_eq!(codebuddy[0].entries[0].items, ["style.md"]);
+
+        let workbuddy = inspect_project_config("workbuddy".to_string(), clean_path(&root)).unwrap();
+        assert_eq!(workbuddy[0].kind, "memory");
+        assert_eq!(workbuddy[0].entries[0].items, ["2026-01-01.md"]);
+
+        let codex = inspect_project_config("codex".to_string(), clean_path(&root)).unwrap();
+        assert_eq!(codex[0].kind, "global-rules");
+        assert_eq!(codex[0].entries[0].path, clean_path(&root.join("AGENTS.md")));
+        assert_eq!(codex[1].kind, "plugins");
+        assert_eq!(codex[1].entries[0].items, ["demo-plugin"]);
+
+        assert!(inspect_project_config("claude-code".to_string(), clean_path(&root.join("missing"))).is_err());
+        assert!(inspect_project_config("unknown".to_string(), clean_path(&root)).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

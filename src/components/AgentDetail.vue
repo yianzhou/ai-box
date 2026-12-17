@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import type { AgentInfo, AgentInstallation } from "../types";
+import type { AgentInfo, AgentInstallation, ConfigCategory } from "../types";
 import { visualFor } from "../agentVisuals";
 
 const props = defineProps<{
@@ -9,9 +9,18 @@ const props = defineProps<{
   initialLoading: boolean;
   refreshing: boolean;
   error: string | null;
+  projectPath: string | null;
+  projectConfig: ConfigCategory[] | null;
+  projectLoading: boolean;
+  projectError: string | null;
 }>();
 
-const emit = defineEmits<{ (e: "refresh"): void }>();
+const emit = defineEmits<{
+  (e: "refresh"): void;
+  (e: "choose-project"): void;
+  (e: "clear-project"): void;
+  (e: "reload-project"): void;
+}>();
 
 const visual = computed(() =>
   props.agent ? visualFor(props.agent.id, props.agent.name) : null,
@@ -26,6 +35,14 @@ function sourceLabel(source: AgentInstallation["source"]): string {
 const configLocationCount = computed(
   () =>
     props.agent?.config.reduce(
+      (total, category) => total + category.entries.length,
+      0,
+    ) ?? 0,
+);
+
+const projectLocationCount = computed(
+  () =>
+    props.projectConfig?.reduce(
       (total, category) => total + category.entries.length,
       0,
     ) ?? 0,
@@ -205,6 +222,138 @@ async function revealLocation(path: string) {
             </ul>
           </div>
         </div>
+      </section>
+
+      <section class="block">
+        <div class="block-head">
+          <h2 class="block-title">项目级配置</h2>
+          <span v-if="projectPath && projectConfig" class="block-count">
+            共 {{ projectLocationCount }} 处 · 仅当前项目生效
+          </span>
+        </div>
+
+        <div v-if="!projectPath" class="empty project-empty">
+          <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M12 11.5v4.5M9.75 13.75h4.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+            />
+          </svg>
+          <p class="empty-title">未选择项目文件夹</p>
+          <p class="empty-desc">
+            选择项目文件夹后，查看 {{ agent.name }} 在该项目内的配置
+          </p>
+          <button type="button" class="pick-btn" @click="emit('choose-project')">
+            选择文件夹
+          </button>
+        </div>
+
+        <template v-else>
+          <div class="project-bar">
+            <button
+              type="button"
+              class="config-path-btn project-path-btn"
+              :title="`在资源管理器中显示：${projectPath}`"
+              @click="revealLocation(projectPath)"
+            >
+              <code class="config-path">{{ projectPath }}</code>
+              <svg class="config-open-icon" viewBox="0 0 16 16" aria-hidden="true">
+                <path
+                  d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h4.5A1.5 1.5 0 0 1 13.5 6.5v5A1.5 1.5 0 0 1 12 13H3.5A1.5 1.5 0 0 1 2 11.5z"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.3"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <button type="button" class="mini-btn" @click="emit('choose-project')">
+              更换
+            </button>
+            <button type="button" class="mini-btn" @click="emit('clear-project')">
+              清除
+            </button>
+          </div>
+
+          <div v-if="projectLoading" class="project-state">
+            <span class="spinner project-spinner" aria-hidden="true"></span>
+            <span>正在读取项目配置…</span>
+          </div>
+
+          <div v-else-if="projectError" class="banner project-banner" role="alert">
+            <span class="banner-text">读取失败：{{ projectError }}</span>
+            <button
+              type="button"
+              class="banner-action"
+              @click="emit('reload-project')"
+            >
+              重试
+            </button>
+          </div>
+
+          <div v-else-if="projectConfig && projectConfig.length" class="config-groups">
+            <div
+              v-for="category in projectConfig"
+              :key="category.kind"
+              class="config-group"
+            >
+              <h3 class="config-label">{{ category.label }}</h3>
+              <ul class="config-list">
+                <li
+                  v-for="entry in category.entries"
+                  :key="entry.path"
+                  class="config-card"
+                >
+                  <button
+                    type="button"
+                    class="config-path-btn"
+                    :title="`在资源管理器中显示：${entry.path}`"
+                    @click="revealLocation(entry.path)"
+                  >
+                    <code class="config-path">{{ entry.path }}</code>
+                    <svg class="config-open-icon" viewBox="0 0 16 16" aria-hidden="true">
+                      <path
+                        d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h4.5A1.5 1.5 0 0 1 13.5 6.5v5A1.5 1.5 0 0 1 12 13H3.5A1.5 1.5 0 0 1 2 11.5z"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.3"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </button>
+
+                  <div v-if="entry.items.length" class="config-items">
+                    <span
+                      v-for="item in entry.items"
+                      :key="item"
+                      class="config-item"
+                    >
+                      {{ item }}
+                    </span>
+                  </div>
+                  <p v-else-if="entry.kind === 'dir'" class="config-empty">空目录</p>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <div v-else class="empty project-empty">
+            <p class="empty-title">未检测到 {{ agent.name }} 的项目级配置</p>
+            <p class="empty-desc">
+              已检查该项目下常见的规则、技能、MCP、插件与设置位置
+            </p>
+          </div>
+        </template>
       </section>
     </template>
 
@@ -610,6 +759,93 @@ async function revealLocation(path: string) {
   margin: 8px 0 0;
   font-size: 12px;
   color: var(--text-3);
+}
+
+.project-empty {
+  padding: 32px 24px;
+}
+
+.pick-btn {
+  margin-top: 14px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  transition: opacity 0.15s ease;
+}
+
+.pick-btn:hover {
+  opacity: 0.88;
+}
+
+.pick-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.project-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.project-path-btn {
+  flex: 1;
+  min-width: 0;
+  border-radius: 10px;
+}
+
+.mini-btn {
+  flex: none;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.mini-btn:hover {
+  color: var(--text);
+  border-color: var(--text-3);
+}
+
+.mini-btn:active {
+  background: var(--hover);
+}
+
+.mini-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.project-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 16px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+.project-spinner {
+  width: 16px;
+  height: 16px;
+  border-width: 1.5px;
+}
+
+.project-banner {
+  margin-top: 0;
 }
 
 @keyframes spin {
