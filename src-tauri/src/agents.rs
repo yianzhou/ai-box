@@ -42,6 +42,12 @@ const AGENTS: &[AgentSpec] = &[
         npm_packages: &[],
     },
     AgentSpec {
+        id: "antigravity-cli",
+        name: "Antigravity CLI",
+        commands: &["agy"],
+        npm_packages: &[],
+    },
+    AgentSpec {
         id: "claude-code",
         name: "Claude Code",
         commands: &["claude"],
@@ -328,6 +334,11 @@ fn push_known_candidates(spec: &AgentSpec, out: &mut Vec<PathBuf>) {
                 out.push(program_files.join("Antigravity").join("Antigravity.exe"));
             }
         }
+        "antigravity-cli" => {
+            if let Some(local) = &local_app_data {
+                out.push(local.join("agy").join("bin").join("agy.exe"));
+            }
+        }
         "claude-code" => {
             if let Some(home) = &home {
                 out.push(home.join(".local").join("bin").join("claude.exe"));
@@ -502,7 +513,7 @@ mod tests {
     fn detect_agents_returns_consistent_results() {
         let agents = detect_agents();
         let ids: Vec<&str> = agents.iter().map(|agent| agent.id.as_str()).collect();
-        assert_eq!(ids, ["antigravity", "claude-code", "codex"]);
+        assert_eq!(ids, ["antigravity", "antigravity-cli", "claude-code", "codex"]);
         for agent in &agents {
             assert_eq!(agent.installed, !agent.installations.is_empty());
             let mut keys = HashSet::new();

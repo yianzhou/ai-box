@@ -11,6 +11,10 @@ const AGENT_VISUALS: Record<string, AgentVisual> = {
     monogram: "Ag",
     badge: "linear-gradient(135deg, #8b5cf6, #3b82f6)",
   },
+  "antigravity-cli": {
+    monogram: "Ag",
+    badge: "linear-gradient(135deg, #64748b, #334155)",
+  },
   "claude-code": {
     monogram: "CC",
     badge: "linear-gradient(135deg, #e08b6d, #d97757)",
