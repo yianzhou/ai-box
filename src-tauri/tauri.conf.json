@@ -13,10 +13,10 @@
     "windows": [
       {
         "title": "ai-box",
-        "width": 880,
-        "height": 600,
-        "minWidth": 640,
-        "minHeight": 420
+        "width": 1200,
+        "height": 820,
+        "minWidth": 820,
+        "minHeight": 560
       }
     ],
     "security": {

@@ -402,13 +402,13 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  padding: 24px;
   background: rgba(15, 20, 30, 0.45);
 }
 
 .modal {
-  width: min(760px, 100%);
-  max-height: min(720px, calc(100vh - 32px));
+  width: min(1100px, 100%);
+  max-height: min(900px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
   background: var(--panel);

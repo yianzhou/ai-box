@@ -701,7 +701,8 @@ function closeSessionDetail() {
 
 <style scoped>
 .detail {
-  max-width: 820px;
+  width: 80%;
+  margin-inline: auto;
   padding: 20px 28px 32px;
 }
 
