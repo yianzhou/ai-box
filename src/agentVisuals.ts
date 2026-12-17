@@ -19,9 +19,17 @@ const AGENT_VISUALS: Record<string, AgentVisual> = {
     monogram: "CC",
     badge: "linear-gradient(135deg, #e08b6d, #d97757)",
   },
+  codebuddy: {
+    monogram: "CB",
+    badge: "linear-gradient(135deg, #4ade80, #16a34a)",
+  },
   codex: {
     monogram: "Cx",
     badge: "linear-gradient(135deg, #16b8a6, #0e8f80)",
+  },
+  workbuddy: {
+    monogram: "WB",
+    badge: "linear-gradient(135deg, #5b8cff, #7c5cff)",
   },
 };
 

@@ -31,7 +31,7 @@ pub struct ConfigEntry {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigCategory {
-    /// Stable category key: "global-rules" | "rules" | "skills" | "mcp" | "plugins" | "settings".
+    /// Stable category key: "global-rules" | "rules" | "memory" | "skills" | "mcp" | "plugins" | "settings".
     pub kind: String,
     pub label: String,
     pub entries: Vec<ConfigEntry>,
@@ -77,10 +77,22 @@ const AGENTS: &[AgentSpec] = &[
         npm_packages: &["@anthropic-ai/claude-code"],
     },
     AgentSpec {
+        id: "codebuddy",
+        name: "CodeBuddy",
+        commands: &[],
+        npm_packages: &[],
+    },
+    AgentSpec {
         id: "codex",
         name: "Codex",
         commands: &["codex"],
         npm_packages: &["@openai/codex"],
+    },
+    AgentSpec {
+        id: "workbuddy",
+        name: "WorkBuddy",
+        commands: &[],
+        npm_packages: &[],
     },
 ];
 
@@ -416,6 +428,35 @@ fn push_known_candidates(spec: &AgentSpec, out: &mut Vec<PathBuf>) {
                 );
             }
         }
+        "codebuddy" => {
+            if let Some(local) = &local_app_data {
+                out.push(
+                    local
+                        .join("Programs")
+                        .join("CodeBuddy CN")
+                        .join("CodeBuddy CN.exe"),
+                );
+                out.push(
+                    local
+                        .join("Programs")
+                        .join("CodeBuddy")
+                        .join("CodeBuddy.exe"),
+                );
+            }
+        }
+        "workbuddy" => {
+            if let Some(local) = &local_app_data {
+                out.push(
+                    local
+                        .join("Programs")
+                        .join("WorkBuddy")
+                        .join("WorkBuddy.exe"),
+                );
+            }
+            if let Some(program_files) = &program_files {
+                out.push(program_files.join("WorkBuddy").join("WorkBuddy.exe"));
+            }
+        }
         _ => {}
     }
 }
@@ -465,6 +506,20 @@ fn push_known_candidates(spec: &AgentSpec, out: &mut Vec<PathBuf>) {
             out.push(PathBuf::from("/usr/local/bin/codex"));
             out.push(PathBuf::from("/opt/homebrew/lib/node_modules/@openai/codex"));
             out.push(PathBuf::from("/usr/local/lib/node_modules/@openai/codex"));
+        }
+        "codebuddy" => {
+            out.push(PathBuf::from("/Applications/CodeBuddy.app"));
+            out.push(PathBuf::from("/Applications/CodeBuddy CN.app"));
+            if let Some(home) = &home {
+                out.push(home.join("Applications").join("CodeBuddy.app"));
+                out.push(home.join("Applications").join("CodeBuddy CN.app"));
+            }
+        }
+        "workbuddy" => {
+            out.push(PathBuf::from("/Applications/WorkBuddy.app"));
+            if let Some(home) = &home {
+                out.push(home.join("Applications").join("WorkBuddy.app"));
+            }
         }
         _ => {}
     }
@@ -553,9 +608,11 @@ impl EntryPlan {
 fn config_categories(spec: &AgentSpec) -> Vec<ConfigCategory> {
     let plans = match spec.id {
         "claude-code" => claude_config_plan(),
+        "codebuddy" => codebuddy_config_plan(),
         "codex" => codex_config_plan(),
         "antigravity" => antigravity_config_plan(false),
         "antigravity-cli" => antigravity_config_plan(true),
+        "workbuddy" => workbuddy_config_plan(),
         _ => Vec::new(),
     };
     materialize_plan(plans)
@@ -703,6 +760,74 @@ fn antigravity_config_plan(is_cli: bool) -> Vec<CategoryPlan> {
             kind: "settings",
             label: "设置",
             entries: settings,
+        },
+    ]
+}
+
+fn codebuddy_config_plan() -> Vec<CategoryPlan> {
+    let Some(user_home) = home_dir() else {
+        return Vec::new();
+    };
+    let root = user_home.join(".codebuddy");
+    vec![
+        CategoryPlan {
+            kind: "memory",
+            label: "记忆",
+            entries: vec![EntryPlan::dir(root.join("memery"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![EntryPlan::dir(root.join("skills"))],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(root.join("mcp.json"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![EntryPlan::dir(root.join("plugins"))],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![EntryPlan::file(root.join("settings.json"))],
+        },
+    ]
+}
+
+fn workbuddy_config_plan() -> Vec<CategoryPlan> {
+    let Some(user_home) = home_dir() else {
+        return Vec::new();
+    };
+    let root = user_home.join(".workbuddy");
+    vec![
+        CategoryPlan {
+            kind: "memory",
+            label: "记忆",
+            entries: vec![EntryPlan::dir(root.join("memory"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![EntryPlan::dir(root.join("skills"))],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(root.join("mcp.json"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![EntryPlan::dir(root.join("plugins"))],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![EntryPlan::file(root.join("settings.json"))],
         },
     ]
 }
@@ -907,7 +1032,17 @@ mod tests {
     fn detect_agents_returns_consistent_results() {
         let agents = detect_agents();
         let ids: Vec<&str> = agents.iter().map(|agent| agent.id.as_str()).collect();
-        assert_eq!(ids, ["antigravity", "antigravity-cli", "claude-code", "codex"]);
+        assert_eq!(
+            ids,
+            [
+                "antigravity",
+                "antigravity-cli",
+                "claude-code",
+                "codebuddy",
+                "codex",
+                "workbuddy"
+            ]
+        );
         for agent in &agents {
             assert_eq!(agent.installed, !agent.installations.is_empty());
             let mut keys = HashSet::new();
@@ -921,9 +1056,10 @@ mod tests {
 
     #[test]
     fn config_categories_follow_fixed_order_with_existing_paths() {
-        const ORDER: [(&str, &str); 6] = [
+        const ORDER: [(&str, &str); 7] = [
             ("global-rules", "全局规则"),
             ("rules", "Rules"),
+            ("memory", "记忆"),
             ("skills", "Skills"),
             ("mcp", "MCP"),
             ("plugins", "插件"),

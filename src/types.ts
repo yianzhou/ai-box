@@ -7,6 +7,7 @@ export interface AgentInstallation {
 export type ConfigCategoryKind =
   | "global-rules"
   | "rules"
+  | "memory"
   | "skills"
   | "mcp"
   | "plugins"
