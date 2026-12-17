@@ -1,8 +1,16 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import type { AgentInfo, AgentInstallation, ConfigCategory } from "../types";
+import type {
+  AgentInfo,
+  AgentInstallation,
+  ConfigCategory,
+  SessionGroup,
+  SessionSummary,
+} from "../types";
 import { visualFor } from "../agentVisuals";
+
+const SESSIONS_PAGE_SIZE = 10;
 
 const props = defineProps<{
   agent: AgentInfo | null;
@@ -13,6 +21,9 @@ const props = defineProps<{
   projectConfig: ConfigCategory[] | null;
   projectLoading: boolean;
   projectError: string | null;
+  sessionGroups: SessionGroup[] | null;
+  sessionLoading: boolean;
+  sessionError: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -20,6 +31,7 @@ const emit = defineEmits<{
   (e: "choose-project"): void;
   (e: "clear-project"): void;
   (e: "reload-project"): void;
+  (e: "reload-sessions"): void;
 }>();
 
 const visual = computed(() =>
@@ -47,6 +59,114 @@ const projectLocationCount = computed(
       0,
     ) ?? 0,
 );
+
+const expandedProjects = ref<Record<string, boolean>>({});
+const visibleCounts = ref<Record<string, number>>({});
+const copiedSessionId = ref<string | null>(null);
+let copiedTimer: number | undefined;
+
+const totalSessionCount = computed(
+  () =>
+    props.sessionGroups?.reduce(
+      (total, group) => total + group.sessions.length,
+      0,
+    ) ?? 0,
+);
+
+watch(
+  () => props.agent?.id,
+  () => {
+    expandedProjects.value = {};
+    visibleCounts.value = {};
+    copiedSessionId.value = null;
+  },
+);
+
+watch(
+  () => props.sessionGroups,
+  () => {
+    visibleCounts.value = {};
+  },
+);
+
+onBeforeUnmount(() => {
+  if (copiedTimer) window.clearTimeout(copiedTimer);
+});
+
+function isProjectExpanded(projectPath: string): boolean {
+  return Boolean(expandedProjects.value[projectPath]);
+}
+
+function toggleProject(projectPath: string) {
+  expandedProjects.value = {
+    ...expandedProjects.value,
+    [projectPath]: !isProjectExpanded(projectPath),
+  };
+}
+
+function visibleSessions(group: SessionGroup): SessionSummary[] {
+  const limit = visibleCounts.value[group.projectPath] ?? SESSIONS_PAGE_SIZE;
+  return group.sessions.slice(0, limit);
+}
+
+function remainingSessions(group: SessionGroup): number {
+  const limit = visibleCounts.value[group.projectPath] ?? SESSIONS_PAGE_SIZE;
+  return Math.max(0, group.sessions.length - limit);
+}
+
+function showMoreSessions(group: SessionGroup) {
+  const current = visibleCounts.value[group.projectPath] ?? SESSIONS_PAGE_SIZE;
+  visibleCounts.value = {
+    ...visibleCounts.value,
+    [group.projectPath]: current + SESSIONS_PAGE_SIZE,
+  };
+}
+
+function formatSessionTime(ms: number): string {
+  if (!ms) return "未知时间";
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "未知时间";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const month = pad(date.getMonth() + 1);
+  const day = pad(date.getDate());
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.getFullYear() === new Date().getFullYear()
+    ? `${month}-${day} ${time}`
+    : `${date.getFullYear()}-${month}-${day} ${time}`;
+}
+
+function formatSessionTimeFull(ms: number): string {
+  if (!ms) return "";
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleString("zh-CN");
+}
+
+async function copySessionId(sessionId: string) {
+  try {
+    if (!navigator.clipboard?.writeText) {
+      throw new Error("clipboard unavailable");
+    }
+    await navigator.clipboard.writeText(sessionId);
+  } catch {
+    const textarea = document.createElement("textarea");
+    textarea.value = sessionId;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      document.execCommand("copy");
+    } catch (err) {
+      console.error("无法复制会话 ID：", err);
+    }
+    document.body.removeChild(textarea);
+  }
+  copiedSessionId.value = sessionId;
+  if (copiedTimer) window.clearTimeout(copiedTimer);
+  copiedTimer = window.setTimeout(() => {
+    copiedSessionId.value = null;
+  }, 1500);
+}
 
 async function revealLocation(path: string) {
   try {
@@ -354,6 +474,194 @@ async function revealLocation(path: string) {
             </p>
           </div>
         </template>
+      </section>
+
+      <section class="block">
+        <div class="block-head">
+          <h2 class="block-title">会话列表</h2>
+          <div v-if="agent.installed" class="block-tools">
+            <span v-if="sessionGroups && sessionGroups.length" class="block-count">
+              共 {{ totalSessionCount }} 条 · 横跨 {{ sessionGroups.length }} 个项目
+            </span>
+            <button
+              type="button"
+              class="section-refresh-btn"
+              :disabled="sessionLoading"
+              @click="emit('reload-sessions')"
+            >
+              <svg
+                class="section-refresh-icon"
+                :class="{ spinning: sessionLoading }"
+                viewBox="0 0 16 16"
+                aria-hidden="true"
+              >
+                <path
+                  d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+                <path
+                  d="M13.6 2.4v2.9h-2.9"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <span>{{ sessionLoading ? "读取中…" : "刷新" }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="!agent.installed" class="empty project-empty">
+          <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7A2.5 2.5 0 0 1 17.5 16H11l-4 3v-3H6.5A2.5 2.5 0 0 1 4 13.5z"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M8.5 9.25h7M8.5 12h4.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+            />
+          </svg>
+          <p class="empty-title">未安装 {{ agent.name }}</p>
+          <p class="empty-desc">安装后可查看该 Agent 跨项目的历史会话</p>
+        </div>
+
+        <div v-else-if="sessionError" class="banner project-banner" role="alert">
+          <span class="banner-text">读取失败：{{ sessionError }}</span>
+          <button
+            type="button"
+            class="banner-action"
+            @click="emit('reload-sessions')"
+          >
+            重试
+          </button>
+        </div>
+
+        <div v-else-if="!sessionGroups" class="project-state">
+          <span class="spinner project-spinner" aria-hidden="true"></span>
+          <span>正在读取历史会话…</span>
+        </div>
+
+        <div
+          v-else-if="sessionGroups.length"
+          class="session-groups"
+        >
+          <div
+            v-for="group in sessionGroups"
+            :key="group.projectPath"
+            class="session-group"
+          >
+            <button
+              type="button"
+              class="session-group-head"
+              :aria-expanded="isProjectExpanded(group.projectPath)"
+              @click="toggleProject(group.projectPath)"
+            >
+              <svg
+                class="session-chevron"
+                :class="{ expanded: isProjectExpanded(group.projectPath) }"
+                viewBox="0 0 16 16"
+                aria-hidden="true"
+              >
+                <path
+                  d="M6 3.5 10.5 8 6 12.5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <code class="session-project-path" :title="group.projectPath">
+                {{ group.projectPath }}
+              </code>
+              <span class="session-group-count">
+                {{ group.sessions.length }} 个会话
+              </span>
+            </button>
+
+            <template v-if="isProjectExpanded(group.projectPath)">
+              <ul class="session-list">
+                <li
+                  v-for="session in visibleSessions(group)"
+                  :key="session.sessionId"
+                  class="session-card"
+                >
+                  <p class="session-summary" :title="session.summary">
+                    {{ session.summary || "（无摘要）" }}
+                  </p>
+                  <div class="session-meta">
+                    <span
+                      class="session-meta-item"
+                      :title="formatSessionTimeFull(session.updatedAt)"
+                    >
+                      {{ formatSessionTime(session.updatedAt) }}
+                    </span>
+                    <span class="session-meta-item">
+                      {{ session.turnCount }} 轮
+                    </span>
+                    <button
+                      type="button"
+                      class="session-id-btn"
+                      :class="{
+                        copied: copiedSessionId === session.sessionId,
+                      }"
+                      :title="`点击复制会话 ID：${session.sessionId}`"
+                      @click="copySessionId(session.sessionId)"
+                    >
+                      <code class="session-id-text">
+                        {{ session.sessionId }}
+                      </code>
+                      <span class="session-copy-label">
+                        {{ copiedSessionId === session.sessionId ? "已复制" : "复制" }}
+                      </span>
+                    </button>
+                  </div>
+                </li>
+              </ul>
+              <button
+                v-if="remainingSessions(group) > 0"
+                type="button"
+                class="session-more-btn"
+                @click="showMoreSessions(group)"
+              >
+                查看更多（还有 {{ remainingSessions(group) }} 条）
+              </button>
+            </template>
+          </div>
+        </div>
+
+        <div v-else class="empty project-empty">
+          <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7A2.5 2.5 0 0 1 17.5 16H11l-4 3v-3H6.5A2.5 2.5 0 0 1 4 13.5z"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M9 10.5h6"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+            />
+          </svg>
+          <p class="empty-title">未检测到 {{ agent.name }} 的历史会话</p>
+          <p class="empty-desc">已检查本机所有项目的会话存储位置</p>
+        </div>
       </section>
     </template>
 
@@ -846,6 +1154,212 @@ async function revealLocation(path: string) {
 
 .project-banner {
   margin-top: 0;
+}
+
+.block-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.section-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-3);
+  transition: color 0.15s ease;
+}
+
+.section-refresh-btn:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.section-refresh-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.section-refresh-btn:disabled {
+  opacity: 0.6;
+}
+
+.section-refresh-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.section-refresh-icon.spinning {
+  animation: spin 0.9s linear infinite;
+}
+
+.session-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.session-group {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
+  overflow: hidden;
+}
+
+.session-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 11px 14px;
+  text-align: left;
+  transition: background-color 0.15s ease;
+}
+
+.session-group-head:hover {
+  background: var(--hover);
+}
+
+.session-group-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.session-chevron {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+  transition: transform 0.15s ease;
+}
+
+.session-chevron.expanded {
+  transform: rotate(90deg);
+}
+
+.session-project-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.session-group-count {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.session-list {
+  list-style: none;
+  margin: 0;
+  padding: 10px 10px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.session-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--code-bg);
+}
+
+.session-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.session-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.session-meta-item {
+  flex: none;
+}
+
+.session-id-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--text-3);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.session-id-btn:hover {
+  background: var(--hover);
+  color: var(--text-2);
+}
+
+.session-id-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.session-id-btn.copied {
+  color: var(--ok);
+}
+
+.session-id-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.session-copy-label {
+  flex: none;
+  font-size: 11px;
+}
+
+.session-more-btn {
+  display: block;
+  width: calc(100% - 20px);
+  height: 30px;
+  margin: 8px 10px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.session-more-btn:hover {
+  border-color: var(--text-3);
+  color: var(--text);
+}
+
+.session-more-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 @keyframes spin {

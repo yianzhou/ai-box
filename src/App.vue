@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import AgentSidebar from "./components/AgentSidebar.vue";
 import AgentDetail from "./components/AgentDetail.vue";
-import type { AgentInfo, ConfigCategory } from "./types";
+import type { AgentInfo, ConfigCategory, SessionGroup } from "./types";
 
 const PROJECT_PATH_KEY = "ai-box.projectPath";
 
@@ -36,6 +36,16 @@ const selectedProjectConfig = computed(() =>
   selectedId.value ? projectConfigs.value[selectedId.value] ?? null : null,
 );
 
+const sessionGroups = ref<Record<string, SessionGroup[]>>({});
+const sessionsLoading = ref(false);
+const sessionsError = ref<string | null>(null);
+let sessionsRequestId = 0;
+let sessionsInFlightAgent: string | null = null;
+
+const selectedSessionGroups = computed(() =>
+  selectedId.value ? sessionGroups.value[selectedId.value] ?? null : null,
+);
+
 async function loadAgents() {
   if (refreshing.value) return;
   refreshing.value = true;
@@ -54,6 +64,54 @@ async function loadAgents() {
   }
   if (selectedId.value) {
     await loadProjectConfig(selectedId.value, true);
+    sessionGroups.value = {};
+    await loadSessions(selectedId.value, true);
+  }
+}
+
+async function loadSessions(agentId: string, force = false) {
+  const agent = agents.value.find((item) => item.id === agentId);
+  if (!agent?.installed) {
+    sessionsRequestId += 1;
+    sessionsInFlightAgent = null;
+    sessionsLoading.value = false;
+    sessionsError.value = null;
+    return;
+  }
+  if (!force && sessionGroups.value[agentId]) {
+    sessionsRequestId += 1;
+    sessionsInFlightAgent = null;
+    sessionsLoading.value = false;
+    sessionsError.value = null;
+    return;
+  }
+  if (!force && sessionsLoading.value && sessionsInFlightAgent === agentId) {
+    return;
+  }
+  const requestId = ++sessionsRequestId;
+  sessionsInFlightAgent = agentId;
+  sessionsLoading.value = true;
+  sessionsError.value = null;
+  try {
+    const result = await invoke<SessionGroup[]>("list_agent_sessions", {
+      agentId,
+    });
+    if (requestId !== sessionsRequestId) return;
+    sessionGroups.value = { ...sessionGroups.value, [agentId]: result };
+  } catch (err) {
+    if (requestId !== sessionsRequestId) return;
+    sessionsError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (requestId === sessionsRequestId) {
+      sessionsLoading.value = false;
+      sessionsInFlightAgent = null;
+    }
+  }
+}
+
+function reloadSessions() {
+  if (selectedId.value) {
+    void loadSessions(selectedId.value, true);
   }
 }
 
@@ -136,6 +194,17 @@ watch([selectedId, projectPath], ([agentId]) => {
   void loadProjectConfig(agentId);
 });
 
+watch(selectedId, (agentId) => {
+  if (!agentId) {
+    sessionsRequestId += 1;
+    sessionsInFlightAgent = null;
+    sessionsLoading.value = false;
+    sessionsError.value = null;
+    return;
+  }
+  void loadSessions(agentId);
+});
+
 onMounted(() => {
   void loadAgents();
 });
@@ -159,10 +228,14 @@ onMounted(() => {
         :project-config="selectedProjectConfig"
         :project-loading="projectLoading"
         :project-error="projectError"
+        :session-groups="selectedSessionGroups"
+        :session-loading="sessionsLoading"
+        :session-error="sessionsError"
         @refresh="loadAgents"
         @choose-project="chooseProject"
         @clear-project="clearProject"
         @reload-project="reloadProject"
+        @reload-sessions="reloadSessions"
       />
     </main>
   </div>

@@ -559,7 +559,7 @@ fn join_package(base: &Path, package: &str) -> PathBuf {
 }
 
 /// Strips Windows verbatim prefixes (`\\?\`) and returns a display-friendly path.
-fn clean_path(path: &Path) -> String {
+pub(crate) fn clean_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
@@ -1193,18 +1193,18 @@ fn toml_mcp_server_names(path: &Path) -> Vec<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     env::var_os("USERPROFILE")
         .or_else(|| env::var_os("HOME"))
         .map(PathBuf::from)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME").map(PathBuf::from)
 }
 
-fn claude_root() -> Option<PathBuf> {
+pub(crate) fn claude_root() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("CLAUDE_CONFIG_DIR") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir));
@@ -1213,7 +1213,7 @@ fn claude_root() -> Option<PathBuf> {
     home_dir().map(|home| home.join(".claude"))
 }
 
-fn codex_home() -> Option<PathBuf> {
+pub(crate) fn codex_home() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("CODEX_HOME") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir));

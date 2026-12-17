@@ -32,3 +32,16 @@ export interface AgentInfo {
   installations: AgentInstallation[];
   config: ConfigCategory[];
 }
+
+export interface SessionSummary {
+  sessionId: string;
+  summary: string;
+  projectPath: string;
+  updatedAt: number;
+  turnCount: number;
+}
+
+export interface SessionGroup {
+  projectPath: string;
+  sessions: SessionSummary[];
+}

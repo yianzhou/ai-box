@@ -1,4 +1,5 @@
 mod agents;
+mod sessions;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -7,7 +8,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             agents::detect_agents,
-            agents::inspect_project_config
+            agents::inspect_project_config,
+            sessions::list_agent_sessions
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
