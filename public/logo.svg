@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="b-clip">
+      <rect x="40" y="40" width="944" height="944" rx="220"/>
+    </clipPath>
+    <linearGradient id="b-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#EFF5FF"/>
+      <stop offset="0.5" stop-color="#E3ECFF"/>
+      <stop offset="1" stop-color="#E7E1FF"/>
+    </linearGradient>
+    <radialGradient id="b-blob1" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#6FDDFF" stop-opacity="0.9"/>
+      <stop offset="0.55" stop-color="#8FD8FF" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#8FD8FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="b-blob2" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#AE93FF" stop-opacity="0.9"/>
+      <stop offset="0.55" stop-color="#C4B2FF" stop-opacity="0.36"/>
+      <stop offset="1" stop-color="#C4B2FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="b-blob3" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFE9B8" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#FFE9B8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 玻璃三面 -->
+    <linearGradient id="b-top" x1="290" y1="280" x2="720" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="0.55" stop-color="#DCEBFF" stop-opacity="0.82"/>
+      <stop offset="1" stop-color="#B9D6FF" stop-opacity="0.68"/>
+    </linearGradient>
+    <linearGradient id="b-left" x1="260" y1="430" x2="500" y2="740" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7FA9FF" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#4A70F2" stop-opacity="0.68"/>
+    </linearGradient>
+    <linearGradient id="b-right" x1="770" y1="430" x2="520" y2="740" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#57CFF5" stop-opacity="0.82"/>
+      <stop offset="1" stop-color="#8577F5" stop-opacity="0.7"/>
+    </linearGradient>
+    <linearGradient id="b-edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="b-edge-dark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#DCE9FF" stop-opacity="0.5"/>
+    </linearGradient>
+    <radialGradient id="b-core" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.3" stop-color="#B6F6FF" stop-opacity="0.95"/>
+      <stop offset="0.56" stop-color="#58B4FF" stop-opacity="0.6"/>
+      <stop offset="0.8" stop-color="#7C6BFF" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#7C6BFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="b-glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#9CF2FF" stop-opacity="0.95"/>
+      <stop offset="0.35" stop-color="#7EB4FF" stop-opacity="0.5"/>
+      <stop offset="0.7" stop-color="#A98FFF" stop-opacity="0.2"/>
+      <stop offset="1" stop-color="#A98FFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="b-shadow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#5A6FA8" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#5A6FA8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="b-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.3"/>
+    </linearGradient>
+    <linearGradient id="b-sheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#b-clip)">
+    <!-- 浅色极光底 -->
+    <rect x="40" y="40" width="944" height="944" fill="url(#b-bg)"/>
+    <circle cx="180" cy="800" r="460" fill="url(#b-blob1)"/>
+    <circle cx="850" cy="220" r="500" fill="url(#b-blob2)"/>
+    <circle cx="820" cy="860" r="380" fill="url(#b-blob3)"/>
+    <rect x="41" y="41" width="942" height="942" rx="219" fill="none" stroke="url(#b-rim)" stroke-width="3"/><rect x="43" y="43" width="938" height="938" rx="217" fill="none" stroke="#C9D5EF" stroke-opacity="0.75" stroke-width="5"/>
+  </g>
+
+  <!-- 地面柔影 -->
+  <ellipse cx="512" cy="784" rx="278" ry="46" fill="url(#b-shadow)" opacity="0.8"/>
+
+  <!-- 玻璃盒内核心光（透过玻璃与缝隙发光） -->
+  <circle cx="512" cy="520" r="320" fill="url(#b-glow)"/>
+
+  <g transform="translate(512 506) scale(1.06) translate(-512 -506)">
+    <!-- 盒内光球（面板之后） -->
+    <circle cx="512" cy="528" r="132" fill="url(#b-core)"/>
+
+    <!-- 三块半透明玻璃面 -->
+    <path d="M477.6 300.2 Q512 280.4 546.4 300.2 L725.1 403.4 Q759.5 423.2 725.1 443 L546.4 546.2 Q512 566 477.6 546.2 L298.9 443 Q264.5 423.2 298.9 403.4 Z" fill="url(#b-top)" stroke="url(#b-edge)" stroke-width="8"/>
+    <path d="M262.4 468.5 Q262.4 436.1 290.5 452.3 L469.3 555.5 Q497.4 571.7 497.4 604.1 L497.4 700.7 Q497.4 733.1 469.3 716.9 L290.5 613.7 Q262.4 597.5 262.4 565.1 Z" fill="url(#b-left)" stroke="url(#b-edge-dark)" stroke-width="8"/>
+    <path d="M761.6 468.5 Q761.6 436.1 733.5 452.3 L554.7 555.5 Q526.6 571.7 526.6 604.1 L526.6 700.7 Q526.6 733.1 554.7 716.9 L733.5 613.7 Q761.6 597.5 761.6 565.1 Z" fill="url(#b-right)" stroke="url(#b-edge)" stroke-width="8"/>
+
+    <!-- 玻璃反光 -->
+    <path d="M320 420 L470 333 L540 374 L368 471 Z" fill="url(#b-sheen)" opacity="0.55"/>
+    <path d="M300 500 L360 470 L360 660 L300 622 Z" fill="#FFFFFF" opacity="0.16"/>
+    <path d="M700 500 L640 470 L640 660 L700 622 Z" fill="#FFFFFF" opacity="0.22"/>
+
+    <!-- 高光棱线 -->
+    <path d="M304 404 L512 284 L720 404" fill="none" stroke="#FFFFFF" stroke-opacity="0.95" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- 白色星芒（核心前景） -->
+  <circle cx="512" cy="532" r="120" fill="url(#b-glow)" opacity="0.8"/>
+  <path d="M512 448 Q521 527 598 544 Q521 561 512 640 Q503 561 426 544 Q503 527 512 448 Z" fill="#FFFFFF"/>
+</svg>

@@ -18,7 +18,7 @@ function visual(agent: AgentInfo) {
 <template>
   <aside class="sidebar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">AI</span>
+      <img class="brand-mark" src="/logo.svg" alt="" aria-hidden="true" />
       <div class="brand-text">
         <span class="brand-name">AI Box</span>
         <span class="brand-sub">本机 Agent</span>
@@ -78,14 +78,7 @@ function visual(agent: AgentInfo) {
   width: 28px;
   height: 28px;
   flex: none;
-  display: grid;
-  place-items: center;
-  border-radius: 8px;
-  background: linear-gradient(135deg, #4f7cff, #7c5cff);
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  display: block;
 }
 
 .brand-text {
