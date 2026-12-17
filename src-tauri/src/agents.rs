@@ -18,11 +18,34 @@ pub struct AgentInstallation {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConfigEntry {
+    /// Absolute path of a global config file or directory.
+    pub path: String,
+    /// "file" or "dir".
+    pub kind: String,
+    /// Names found at this location: skill names, rule files, MCP server names,
+    /// plugin names, … Empty for plain files or empty directories.
+    pub items: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigCategory {
+    /// Stable category key: "global-rules" | "rules" | "skills" | "mcp" | "plugins" | "settings".
+    pub kind: String,
+    pub label: String,
+    pub entries: Vec<ConfigEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentInfo {
     pub id: String,
     pub name: String,
     pub installed: bool,
     pub installations: Vec<AgentInstallation>,
+    /// User-level (all projects on this machine) configuration locations.
+    pub config: Vec<ConfigCategory>,
 }
 
 struct AgentSpec {
@@ -84,11 +107,19 @@ fn detect_agent(spec: &AgentSpec) -> AgentInfo {
         }
     }
 
+    let installed = !installations.is_empty();
+    let config = if installed {
+        config_categories(spec)
+    } else {
+        Vec::new()
+    };
+
     AgentInfo {
         id: spec.id.to_string(),
         name: spec.name.to_string(),
-        installed: !installations.is_empty(),
+        installed,
         installations,
+        config,
     }
 }
 
@@ -466,6 +497,369 @@ fn clean_path(path: &Path) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Global (user-level) configuration locations
+// ---------------------------------------------------------------------------
+
+struct CategoryPlan {
+    kind: &'static str,
+    label: &'static str,
+    entries: Vec<EntryPlan>,
+}
+
+struct EntryPlan {
+    path: PathBuf,
+    probe: EntryProbe,
+}
+
+#[derive(Clone, Copy)]
+enum EntryProbe {
+    Dir,
+    File,
+    JsonMcpServers,
+    TomlMcpServers,
+}
+
+impl EntryPlan {
+    fn dir(path: PathBuf) -> Self {
+        Self {
+            path,
+            probe: EntryProbe::Dir,
+        }
+    }
+
+    fn file(path: PathBuf) -> Self {
+        Self {
+            path,
+            probe: EntryProbe::File,
+        }
+    }
+
+    fn json_mcp(path: PathBuf) -> Self {
+        Self {
+            path,
+            probe: EntryProbe::JsonMcpServers,
+        }
+    }
+
+    fn toml_mcp(path: PathBuf) -> Self {
+        Self {
+            path,
+            probe: EntryProbe::TomlMcpServers,
+        }
+    }
+}
+
+fn config_categories(spec: &AgentSpec) -> Vec<ConfigCategory> {
+    let plans = match spec.id {
+        "claude-code" => claude_config_plan(),
+        "codex" => codex_config_plan(),
+        "antigravity" => antigravity_config_plan(false),
+        "antigravity-cli" => antigravity_config_plan(true),
+        _ => Vec::new(),
+    };
+    materialize_plan(plans)
+}
+
+fn claude_config_plan() -> Vec<CategoryPlan> {
+    let Some(root) = claude_root() else {
+        return Vec::new();
+    };
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "全局规则",
+            entries: vec![EntryPlan::file(root.join("CLAUDE.md"))],
+        },
+        CategoryPlan {
+            kind: "rules",
+            label: "Rules",
+            entries: vec![EntryPlan::dir(root.join("rules"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![EntryPlan::dir(root.join("skills"))],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(root.join(".claude.json"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![EntryPlan::dir(root.join("plugins"))],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![EntryPlan::file(root.join("settings.json"))],
+        },
+    ]
+}
+
+fn codex_config_plan() -> Vec<CategoryPlan> {
+    let Some(home) = codex_home() else {
+        return Vec::new();
+    };
+    let Some(user_home) = home_dir() else {
+        return Vec::new();
+    };
+    let agents_dir = user_home.join(".agents");
+    let config_toml = home.join("config.toml");
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "全局规则",
+            entries: vec![
+                EntryPlan::file(home.join("AGENTS.override.md")),
+                EntryPlan::file(home.join("AGENTS.md")),
+            ],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![
+                EntryPlan::dir(agents_dir.join("skills")),
+                EntryPlan::dir(home.join("skills")),
+            ],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::toml_mcp(config_toml.clone())],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![
+                EntryPlan::dir(home.join("plugins")),
+                EntryPlan::file(agents_dir.join("plugins").join("marketplace.json")),
+            ],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![EntryPlan::file(config_toml)],
+        },
+    ]
+}
+
+fn antigravity_config_plan(is_cli: bool) -> Vec<CategoryPlan> {
+    let Some(user_home) = home_dir() else {
+        return Vec::new();
+    };
+    let gemini = user_home.join(".gemini");
+    let config = gemini.join("config");
+    let cli_dir = gemini.join("antigravity-cli");
+    let agents_dir = user_home.join(".agents");
+
+    let mut rules = vec![EntryPlan::dir(config.join("rules"))];
+    let mut skills = vec![
+        EntryPlan::dir(config.join("skills")),
+        EntryPlan::dir(agents_dir.join("skills")),
+    ];
+    let mut settings = vec![EntryPlan::file(config.join("config.json"))];
+
+    if is_cli {
+        rules.push(EntryPlan::dir(cli_dir.join("rules")));
+        skills.push(EntryPlan::dir(cli_dir.join("skills")));
+        settings.push(EntryPlan::file(cli_dir.join("settings.json")));
+    }
+
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "全局规则",
+            entries: vec![
+                EntryPlan::file(gemini.join("GEMINI.md")),
+                EntryPlan::file(gemini.join("AGENTS.md")),
+                EntryPlan::file(config.join("GEMINI.md")),
+                EntryPlan::file(config.join("AGENTS.md")),
+            ],
+        },
+        CategoryPlan {
+            kind: "rules",
+            label: "Rules",
+            entries: rules,
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: skills,
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(config.join("mcp_config.json"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![EntryPlan::dir(config.join("plugins"))],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: settings,
+        },
+    ]
+}
+
+fn materialize_plan(plans: Vec<CategoryPlan>) -> Vec<ConfigCategory> {
+    plans
+        .into_iter()
+        .filter_map(|plan| {
+            let entries: Vec<ConfigEntry> = plan
+                .entries
+                .into_iter()
+                .filter_map(materialize_entry)
+                .collect();
+            if entries.is_empty() {
+                None
+            } else {
+                Some(ConfigCategory {
+                    kind: plan.kind.to_string(),
+                    label: plan.label.to_string(),
+                    entries,
+                })
+            }
+        })
+        .collect()
+}
+
+fn materialize_entry(plan: EntryPlan) -> Option<ConfigEntry> {
+    let meta = fs::metadata(&plan.path).ok()?;
+    let is_dir = meta.is_dir();
+    let items = match plan.probe {
+        EntryProbe::Dir => {
+            if is_dir {
+                list_dir_names(&plan.path)
+            } else {
+                Vec::new()
+            }
+        }
+        EntryProbe::File => Vec::new(),
+        EntryProbe::JsonMcpServers => {
+            if is_dir {
+                Vec::new()
+            } else {
+                json_mcp_server_names(&plan.path)
+            }
+        }
+        EntryProbe::TomlMcpServers => {
+            if is_dir {
+                Vec::new()
+            } else {
+                toml_mcp_server_names(&plan.path)
+            }
+        }
+    };
+    Some(ConfigEntry {
+        path: clean_path(&plan.path),
+        kind: if is_dir { "dir" } else { "file" }.to_string(),
+        items,
+    })
+}
+
+fn list_dir_names(path: &Path) -> Vec<String> {
+    let Ok(read_dir) = fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read_dir
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                None
+            } else {
+                Some(name)
+            }
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn json_mcp_server_names(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(servers) = value
+        .get("mcpServers")
+        .or_else(|| value.get("servers"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = servers.keys().cloned().collect();
+    names.sort();
+    names
+}
+
+fn toml_mcp_server_names(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+            continue;
+        }
+        let header = trimmed.trim_start_matches('[').trim_end_matches(']').trim();
+        let Some(rest) = header.strip_prefix("mcp_servers.") else {
+            continue;
+        };
+        let name = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.split('"').next().unwrap_or("")
+        } else {
+            rest.split('.').next().unwrap_or("")
+        }
+        .trim();
+        if name.is_empty() || names.iter().any(|existing| existing == name) {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    names.sort();
+    names
+}
+
+#[cfg(target_os = "windows")]
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME").map(PathBuf::from)
+}
+
+fn claude_root() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("CLAUDE_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    home_dir().map(|home| home.join(".claude"))
+}
+
+fn codex_home() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("CODEX_HOME") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    home_dir().map(|home| home.join(".codex"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +917,61 @@ mod tests {
             }
         }
         eprintln!("{}", serde_json::to_string_pretty(&agents).unwrap());
+    }
+
+    #[test]
+    fn config_categories_follow_fixed_order_with_existing_paths() {
+        const ORDER: [(&str, &str); 6] = [
+            ("global-rules", "全局规则"),
+            ("rules", "Rules"),
+            ("skills", "Skills"),
+            ("mcp", "MCP"),
+            ("plugins", "插件"),
+            ("settings", "设置"),
+        ];
+        for agent in detect_agents() {
+            let mut last_index: Option<usize> = None;
+            for category in &agent.config {
+                let index = ORDER
+                    .iter()
+                    .position(|(kind, _)| *kind == category.kind.as_str())
+                    .unwrap_or_else(|| panic!("unknown config category {}", category.kind));
+                assert_eq!(category.label, ORDER[index].1);
+                if let Some(prev) = last_index {
+                    assert!(index > prev, "categories must follow the fixed order");
+                }
+                last_index = Some(index);
+                assert!(!category.entries.is_empty());
+                for entry in &category.entries {
+                    assert!(
+                        Path::new(&entry.path).exists(),
+                        "entry path should exist: {}",
+                        entry.path
+                    );
+                    assert!(entry.kind == "file" || entry.kind == "dir");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parses_mcp_server_names_from_toml_and_json() {
+        let dir = env::temp_dir().join(format!("ai-box-config-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let toml_path = dir.join("config.toml");
+        fs::write(
+            &toml_path,
+            "model = \"gpt-5\"\n[mcp_servers.context7]\ncommand = \"npx\"\n[mcp_servers.\"my.server\"]\n[mcp_servers.context7.env]\nA = \"1\"\n",
+        )
+        .unwrap();
+        assert_eq!(toml_mcp_server_names(&toml_path), vec!["context7", "my.server"]);
+
+        let json_path = dir.join("mcp_config.json");
+        fs::write(&json_path, r#"{"mcpServers":{"zap":{"command":"z"},"alpha":{"command":"a"}}}"#)
+            .unwrap();
+        assert_eq!(json_mcp_server_names(&json_path), vec!["alpha", "zap"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

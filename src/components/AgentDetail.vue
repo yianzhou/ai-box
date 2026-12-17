@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { AgentInfo, AgentInstallation } from "../types";
 import { visualFor } from "../agentVisuals";
 
@@ -20,6 +21,22 @@ const busy = computed(() => props.initialLoading || props.refreshing);
 
 function sourceLabel(source: AgentInstallation["source"]): string {
   return source === "path" ? "通过 PATH 检测到" : "在常见安装位置检测到";
+}
+
+const configLocationCount = computed(
+  () =>
+    props.agent?.config.reduce(
+      (total, category) => total + category.entries.length,
+      0,
+    ) ?? 0,
+);
+
+async function revealLocation(path: string) {
+  try {
+    await revealItemInDir(path);
+  } catch (err) {
+    console.error("无法在资源管理器中显示该位置：", err);
+  }
 }
 </script>
 
@@ -134,6 +151,59 @@ function sourceLabel(source: AgentInstallation["source"]): string {
           </svg>
           <p class="empty-title">未在本机检测到 {{ agent.name }}</p>
           <p class="empty-desc">已检查系统 PATH 与常见安装位置</p>
+        </div>
+      </section>
+
+      <section v-if="agent.config.length" class="block">
+        <div class="block-head">
+          <h2 class="block-title">全局配置</h2>
+          <span class="block-count">共 {{ configLocationCount }} 处 · 本机所有项目生效</span>
+        </div>
+
+        <div class="config-groups">
+          <div
+            v-for="category in agent.config"
+            :key="category.kind"
+            class="config-group"
+          >
+            <h3 class="config-label">{{ category.label }}</h3>
+            <ul class="config-list">
+              <li
+                v-for="entry in category.entries"
+                :key="entry.path"
+                class="config-card"
+              >
+                <button
+                  type="button"
+                  class="config-path-btn"
+                  :title="`在资源管理器中显示：${entry.path}`"
+                  @click="revealLocation(entry.path)"
+                >
+                  <code class="config-path">{{ entry.path }}</code>
+                  <svg class="config-open-icon" viewBox="0 0 16 16" aria-hidden="true">
+                    <path
+                      d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h4.5A1.5 1.5 0 0 1 13.5 6.5v5A1.5 1.5 0 0 1 12 13H3.5A1.5 1.5 0 0 1 2 11.5z"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+
+                <div v-if="entry.items.length" class="config-items">
+                  <span
+                    v-for="item in entry.items"
+                    :key="item"
+                    class="config-item"
+                  >
+                    {{ item }}
+                  </span>
+                </div>
+                <p v-else-if="entry.kind === 'dir'" class="config-empty">空目录</p>
+              </li>
+            </ul>
+          </div>
         </div>
       </section>
     </template>
@@ -441,6 +511,104 @@ function sourceLabel(source: AgentInstallation["source"]): string {
 .empty-desc {
   margin: 4px 0 0;
   font-size: 12.5px;
+  color: var(--text-3);
+}
+
+.config-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.config-label {
+  margin: 0 0 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+
+.config-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.config-card {
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
+}
+
+.config-path-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--code-bg);
+  text-align: left;
+  transition: background-color 0.15s ease;
+}
+
+.config-path-btn:hover {
+  background: var(--selected);
+}
+
+.config-path-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.config-path {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-all;
+  transition: color 0.15s ease;
+}
+
+.config-open-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+  transition: color 0.15s ease;
+}
+
+.config-path-btn:hover .config-path,
+.config-path-btn:hover .config-open-icon {
+  color: var(--accent);
+}
+
+.config-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.config-item {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--muted-soft);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.config-empty {
+  margin: 8px 0 0;
+  font-size: 12px;
   color: var(--text-3);
 }
 
