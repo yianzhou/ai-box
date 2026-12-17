@@ -6,10 +6,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .manage(sessions::SessionSourceCache::default())
         .invoke_handler(tauri::generate_handler![
             agents::detect_agents,
             agents::inspect_project_config,
-            sessions::list_agent_sessions
+            sessions::list_agent_sessions,
+            sessions::get_session_detail
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

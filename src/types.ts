@@ -45,3 +45,29 @@ export interface SessionGroup {
   projectPath: string;
   sessions: SessionSummary[];
 }
+
+export type SessionEventKind = "text" | "reasoning" | "tool";
+
+export interface SessionEvent {
+  kind: SessionEventKind;
+  text: string;
+  timestamp: number;
+  name?: string;
+  arguments?: string;
+  result?: string;
+  status?: string;
+}
+
+export interface SessionTurn {
+  index: number;
+  userText: string;
+  userTime: number;
+  events: SessionEvent[];
+}
+
+export interface SessionDetailPage {
+  turns: SessionTurn[];
+  totalTurns: number;
+  hasMore: boolean;
+  nextOffset: number;
+}

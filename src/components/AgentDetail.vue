@@ -9,6 +9,7 @@ import type {
   SessionSummary,
 } from "../types";
 import { visualFor } from "../agentVisuals";
+import SessionDetailModal from "./SessionDetailModal.vue";
 
 const SESSIONS_PAGE_SIZE = 10;
 
@@ -63,6 +64,10 @@ const projectLocationCount = computed(
 const expandedProjects = ref<Record<string, boolean>>({});
 const visibleCounts = ref<Record<string, number>>({});
 const copiedSessionId = ref<string | null>(null);
+const activeSession = ref<{
+  agentId: string;
+  session: SessionSummary;
+} | null>(null);
 let copiedTimer: number | undefined;
 
 const totalSessionCount = computed(
@@ -79,6 +84,7 @@ watch(
     expandedProjects.value = {};
     visibleCounts.value = {};
     copiedSessionId.value = null;
+    activeSession.value = null;
   },
 );
 
@@ -174,6 +180,15 @@ async function revealLocation(path: string) {
   } catch (err) {
     console.error("无法在资源管理器中显示该位置：", err);
   }
+}
+
+function openSessionDetail(session: SessionSummary) {
+  if (!props.agent) return;
+  activeSession.value = { agentId: props.agent.id, session };
+}
+
+function closeSessionDetail() {
+  activeSession.value = null;
 }
 </script>
 
@@ -597,6 +612,12 @@ async function revealLocation(path: string) {
                   v-for="session in visibleSessions(group)"
                   :key="session.sessionId"
                   class="session-card"
+                  role="button"
+                  tabindex="0"
+                  title="查看会话详情"
+                  @click="openSessionDetail(session)"
+                  @keydown.enter.self="openSessionDetail(session)"
+                  @keydown.space.prevent.self="openSessionDetail(session)"
                 >
                   <p class="session-summary" :title="session.summary">
                     {{ session.summary || "（无摘要）" }}
@@ -618,7 +639,7 @@ async function revealLocation(path: string) {
                         copied: copiedSessionId === session.sessionId,
                       }"
                       :title="`点击复制会话 ID：${session.sessionId}`"
-                      @click="copySessionId(session.sessionId)"
+                      @click.stop="copySessionId(session.sessionId)"
                     >
                       <code class="session-id-text">
                         {{ session.sessionId }}
@@ -668,6 +689,13 @@ async function revealLocation(path: string) {
     <div v-else class="state">
       <p>请选择左侧的 Agent 查看本机详情</p>
     </div>
+
+    <SessionDetailModal
+      v-if="activeSession"
+      :agent-id="activeSession.agentId"
+      :session="activeSession.session"
+      @close="closeSessionDetail"
+    />
   </div>
 </template>
 
@@ -1273,6 +1301,18 @@ async function revealLocation(path: string) {
   padding: 10px 12px;
   border-radius: 9px;
   background: var(--code-bg);
+  cursor: pointer;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.session-card:hover {
+  background: var(--hover);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.session-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .session-summary {

@@ -2,16 +2,22 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
+use tauri::State;
 
 use crate::agents::{claude_root, codex_home, home_dir};
 
 const UNKNOWN_PROJECT: &str = "未知项目";
 const MAX_SUMMARY_CHARS: usize = 120;
+const MAX_TOOL_ARGUMENTS_CHARS: usize = 4_000;
+const MAX_TOOL_RESULT_CHARS: usize = 12_000;
+const MAX_REASONING_CHARS: usize = 20_000;
+const MAX_DETAIL_PAGE_SIZE: u32 = 100;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +30,110 @@ pub struct SessionSummary {
     pub updated_at: i64,
     /// Number of user turns (or native step count where that is all the source provides).
     pub turn_count: u32,
+    /// Backend-only storage location used by `get_session_detail`; never sent to the UI.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
+}
+
+/// Remembers where each listed session lives so opening its detail does not have
+/// to rely on the session id alone (ids are not guaranteed to match file names).
+#[derive(Default)]
+pub struct SessionSourceCache {
+    entries: Mutex<HashMap<String, PathBuf>>,
+}
+
+impl SessionSourceCache {
+    fn insert(&self, agent_id: &str, summary: &SessionSummary) {
+        let Some(path) = summary.source_path.as_ref() else {
+            return;
+        };
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        entries.insert(
+            source_key(agent_id, &summary.session_id, &summary.project_path),
+            path.clone(),
+        );
+    }
+
+    fn get(&self, agent_id: &str, session_id: &str, project_path: &str) -> Option<PathBuf> {
+        let entries = self.entries.lock().ok()?;
+        entries
+            .get(&source_key(agent_id, session_id, project_path))
+            .cloned()
+    }
+}
+
+fn source_key(agent_id: &str, session_id: &str, project_path: &str) -> String {
+    format!(
+        "{agent_id}\u{1f}{session_id}\u{1f}{}",
+        project_key(project_path)
+    )
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEvent {
+    /// `text`, `reasoning` or `tool`.
+    pub kind: String,
+    pub text: String,
+    pub timestamp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTurn {
+    /// 1-based position within the whole session.
+    pub index: u32,
+    pub user_text: String,
+    pub user_time: i64,
+    pub events: Vec<SessionEvent>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetailPage {
+    pub turns: Vec<SessionTurn>,
+    pub total_turns: u32,
+    pub has_more: bool,
+    pub next_offset: u32,
+}
+
+enum RawEvent {
+    User {
+        text: String,
+        timestamp: i64,
+    },
+    Text {
+        text: String,
+        timestamp: i64,
+    },
+    Reasoning {
+        text: String,
+        timestamp: i64,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+        timestamp: i64,
+    },
+    ToolResult {
+        call_id: String,
+        name: Option<String>,
+        arguments: String,
+        text: String,
+        status: Option<String>,
+        timestamp: i64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,7 +144,10 @@ pub struct SessionGroup {
 }
 
 #[tauri::command]
-pub fn list_agent_sessions(agent_id: String) -> Result<Vec<SessionGroup>, String> {
+pub fn list_agent_sessions(
+    agent_id: String,
+    cache: State<'_, SessionSourceCache>,
+) -> Result<Vec<SessionGroup>, String> {
     let sessions = match agent_id.as_str() {
         "antigravity" => antigravity_sessions(false)?,
         "antigravity-cli" => antigravity_sessions(true)?,
@@ -44,7 +157,158 @@ pub fn list_agent_sessions(agent_id: String) -> Result<Vec<SessionGroup>, String
         "workbuddy" => workbuddy_sessions(),
         other => return Err(format!("未知的 Agent：{other}")),
     };
+    for session in &sessions {
+        cache.insert(&agent_id, session);
+    }
     Ok(group_sessions(sessions))
+}
+
+#[tauri::command]
+pub fn get_session_detail(
+    agent_id: String,
+    session_id: String,
+    project_path: String,
+    offset: u32,
+    limit: u32,
+    cache: State<'_, SessionSourceCache>,
+) -> Result<SessionDetailPage, String> {
+    let limit = limit.clamp(1, MAX_DETAIL_PAGE_SIZE);
+    let raw_events = load_session_events(&agent_id, &session_id, &project_path, &cache)?;
+    let turns = build_turns(raw_events);
+    let total = turns.len();
+    let start = (offset as usize).min(total);
+    let end = (start + limit as usize).min(total);
+    Ok(SessionDetailPage {
+        turns: turns[start..end].to_vec(),
+        total_turns: total as u32,
+        has_more: end < total,
+        next_offset: end as u32,
+    })
+}
+
+fn load_session_events(
+    agent_id: &str,
+    session_id: &str,
+    project_path: &str,
+    cache: &SessionSourceCache,
+) -> Result<Vec<RawEvent>, String> {
+    let path = match cache.get(agent_id, session_id, project_path) {
+        Some(path) => path,
+        None => resolve_session_source(agent_id, session_id, project_path)?,
+    };
+    match agent_id {
+        "workbuddy" | "codebuddy" => parse_runtime_jsonl_detail(&path),
+        "claude-code" => parse_claude_jsonl_detail(&path),
+        "codex" => parse_codex_jsonl_detail(&path),
+        "antigravity" | "antigravity-cli" => parse_antigravity_db_detail(&path),
+        other => Err(format!("未知的 Agent：{other}")),
+    }
+}
+
+fn resolve_session_source(
+    agent_id: &str,
+    session_id: &str,
+    project_path: &str,
+) -> Result<PathBuf, String> {
+    match agent_id {
+        "workbuddy" => {
+            let root = home_dir()
+                .map(|home| home.join(".workbuddy").join("projects"))
+                .ok_or_else(|| "无法定位用户目录".to_string())?;
+            find_jsonl_by_stem(&root, session_id)
+                .ok_or_else(|| "未找到该会话的存储文件".to_string())
+        }
+        "codebuddy" => {
+            let root = home_dir()
+                .map(|home| home.join(".codebuddy").join("projects"))
+                .ok_or_else(|| "无法定位用户目录".to_string())?;
+            // CodeBuddy keeps its runtime transcript under the session's workspace folder;
+            // an empty file still exists for conversations that only live in SQLite.
+            find_jsonl_by_stem(&root, session_id)
+                .ok_or_else(|| "未找到该会话的消息记录".to_string())
+        }
+        "claude-code" => {
+            let root = claude_root()
+                .map(|root| root.join("projects"))
+                .ok_or_else(|| "无法定位用户目录".to_string())?;
+            let direct = root
+                .join(project_dir_name(project_path))
+                .join(format!("{session_id}.jsonl"));
+            if direct.is_file() {
+                return Ok(direct);
+            }
+            find_jsonl_by_stem(&root, session_id)
+                .ok_or_else(|| "未找到该会话的存储文件".to_string())
+        }
+        "codex" => {
+            let root = codex_home()
+                .map(|home| home.join("sessions"))
+                .ok_or_else(|| "无法定位用户目录".to_string())?;
+            let mut files = Vec::new();
+            collect_jsonl_files(&root, &mut files, 0);
+            files
+                .into_iter()
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.contains(session_id))
+                })
+                .ok_or_else(|| "未找到该会话的存储文件".to_string())
+        }
+        "antigravity" | "antigravity-cli" => {
+            let home = home_dir().ok_or_else(|| "无法定位用户目录".to_string())?;
+            let dir = if agent_id == "antigravity-cli" {
+                "antigravity-cli"
+            } else {
+                "antigravity"
+            };
+            let path = home
+                .join(".gemini")
+                .join(dir)
+                .join("conversations")
+                .join(format!("{session_id}.db"));
+            if path.is_file() {
+                Ok(path)
+            } else {
+                Err("未找到该会话的数据库文件".to_string())
+            }
+        }
+        other => Err(format!("未知的 Agent：{other}")),
+    }
+}
+
+fn project_dir_name(project_path: &str) -> String {
+    // Claude Code names project folders by replacing path separators and ':' with '-'.
+    project_path
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '\\' | '/' | ':' => '-',
+            other => other,
+        })
+        .collect()
+}
+
+fn find_jsonl_by_stem(root: &Path, session_id: &str) -> Option<PathBuf> {
+    let projects = fs::read_dir(root).ok()?;
+    for project in projects.flatten() {
+        let project_dir = project.path();
+        if !project_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&project_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_jsonl_file(&path)
+                && path.file_stem().and_then(|stem| stem.to_str()) == Some(session_id)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn group_sessions(mut sessions: Vec<SessionSummary>) -> Vec<SessionGroup> {
@@ -197,6 +461,7 @@ fn scan_runtime_jsonl(path: &Path, fallback_project: &str) -> Option<SessionSumm
             .unwrap_or_else(|| normalize_project_path(fallback_project)),
         updated_at,
         turn_count: turns,
+        source_path: Some(path.to_path_buf()),
     })
 }
 
@@ -326,6 +591,7 @@ fn scan_claude_jsonl(path: &Path, fallback_project: &str) -> Option<SessionSumma
             .unwrap_or_else(|| normalize_project_path(fallback_project)),
         updated_at,
         turn_count: turns,
+        source_path: Some(path.to_path_buf()),
     })
 }
 
@@ -467,6 +733,7 @@ fn scan_codex_jsonl(path: &Path) -> Option<SessionSummary> {
         project_path: project_path.unwrap_or_else(|| UNKNOWN_PROJECT.to_string()),
         updated_at,
         turn_count,
+        source_path: Some(path.to_path_buf()),
     })
 }
 
@@ -529,7 +796,8 @@ fn codebuddy_sessions() -> Result<Vec<SessionSummary>, String> {
         };
         let mut summary = truncate_summary(&clean_text(title));
         let mut turn_count = 0u32;
-        if let Some(file) = runtime_files.get(&row.id) {
+        let source_path = runtime_files.get(&row.id).cloned();
+        if let Some(file) = source_path.as_deref() {
             if let Some(scanned) = scan_runtime_jsonl(file, &project_path) {
                 turn_count = scanned.turn_count;
                 if summary.is_empty() {
@@ -548,6 +816,7 @@ fn codebuddy_sessions() -> Result<Vec<SessionSummary>, String> {
             project_path,
             updated_at,
             turn_count,
+            source_path,
         });
     }
     Ok(sessions)
@@ -656,12 +925,17 @@ fn antigravity_sessions(is_cli: bool) -> Result<Vec<SessionSummary>, String> {
         } else {
             truncate_summary(&title)
         };
+        let conversation_id = row.conversation_id.trim().to_string();
+        let conversation_db = data_dir
+            .join("conversations")
+            .join(format!("{conversation_id}.db"));
         sessions.push(SessionSummary {
-            session_id: row.conversation_id.trim().to_string(),
+            session_id: conversation_id,
             summary,
             project_path: antigravity_project_path(&row.workspace_uris),
             updated_at,
             turn_count: row.step_count.clamp(0, u32::MAX as i64) as u32,
+            source_path: conversation_db.is_file().then_some(conversation_db),
         });
     }
     Ok(sessions)
@@ -682,6 +956,881 @@ fn antigravity_project_path(raw: &str) -> String {
 
 fn is_missing_table(err: &rusqlite::Error) -> bool {
     err.to_string().contains("no such table")
+}
+
+// ---------------------------------------------------------------------------
+// Session detail parsing
+// ---------------------------------------------------------------------------
+
+struct TurnBuilder {
+    user_text: String,
+    user_time: i64,
+    events: Vec<SessionEvent>,
+}
+
+fn ensure_turn(builders: &mut Vec<TurnBuilder>, timestamp: i64) -> usize {
+    if builders.is_empty() {
+        builders.push(TurnBuilder {
+            user_text: String::new(),
+            user_time: timestamp,
+            events: Vec::new(),
+        });
+    }
+    builders.len() - 1
+}
+
+fn push_text_event(builders: &mut Vec<TurnBuilder>, kind: &str, text: &str, timestamp: i64) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let turn = ensure_turn(builders, timestamp);
+    builders[turn].events.push(SessionEvent {
+        kind: kind.to_string(),
+        text: trimmed.to_string(),
+        timestamp,
+        name: None,
+        arguments: None,
+        result: None,
+        status: None,
+    });
+}
+
+fn build_turns(events: Vec<RawEvent>) -> Vec<SessionTurn> {
+    let mut builders: Vec<TurnBuilder> = Vec::new();
+    let mut pending_tools: HashMap<String, (usize, usize)> = HashMap::new();
+
+    for event in events {
+        match event {
+            RawEvent::User { text, timestamp } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                builders.push(TurnBuilder {
+                    user_text: trimmed.to_string(),
+                    user_time: timestamp,
+                    events: Vec::new(),
+                });
+            }
+            RawEvent::Text { text, timestamp } => {
+                push_text_event(&mut builders, "text", &text, timestamp);
+            }
+            RawEvent::Reasoning { text, timestamp } => {
+                let text = truncate_chars(text.trim(), MAX_REASONING_CHARS);
+                push_text_event(&mut builders, "reasoning", &text, timestamp);
+            }
+            RawEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+                timestamp,
+            } => {
+                let turn = ensure_turn(&mut builders, timestamp);
+                let arguments = truncate_chars(arguments.trim(), MAX_TOOL_ARGUMENTS_CHARS);
+                let event_index = builders[turn].events.len();
+                builders[turn].events.push(SessionEvent {
+                    kind: "tool".to_string(),
+                    text: String::new(),
+                    timestamp,
+                    name: Some(name),
+                    arguments: (!arguments.is_empty()).then_some(arguments),
+                    result: None,
+                    status: None,
+                });
+                if !call_id.is_empty() {
+                    pending_tools.insert(call_id, (turn, event_index));
+                }
+            }
+            RawEvent::ToolResult {
+                call_id,
+                name,
+                arguments,
+                text,
+                status,
+                timestamp,
+            } => {
+                let result = truncate_chars(text.trim(), MAX_TOOL_RESULT_CHARS);
+                let pending = (!call_id.is_empty())
+                    .then(|| pending_tools.remove(&call_id))
+                    .flatten();
+                if let Some((turn, event_index)) = pending {
+                    let tool = &mut builders[turn].events[event_index];
+                    if !result.is_empty() {
+                        tool.result = Some(result);
+                    }
+                    if tool.name.as_deref().is_none_or(str::is_empty) {
+                        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+                            tool.name = Some(name);
+                        }
+                    }
+                    if tool.status.is_none() {
+                        tool.status = status;
+                    }
+                } else {
+                    let turn = ensure_turn(&mut builders, timestamp);
+                    let arguments = truncate_chars(arguments.trim(), MAX_TOOL_ARGUMENTS_CHARS);
+                    builders[turn].events.push(SessionEvent {
+                        kind: "tool".to_string(),
+                        text: String::new(),
+                        timestamp,
+                        name: name.filter(|name| !name.trim().is_empty()),
+                        arguments: (!arguments.is_empty()).then_some(arguments),
+                        result: (!result.is_empty()).then_some(result),
+                        status,
+                    });
+                }
+            }
+        }
+    }
+
+    builders
+        .into_iter()
+        .enumerate()
+        .map(|(position, builder)| SessionTurn {
+            index: (position + 1) as u32,
+            user_text: builder.user_text,
+            user_time: builder.user_time,
+            events: builder.events,
+        })
+        .collect()
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut shortened: String = text.chars().take(max).collect();
+    shortened.push_str("\n…（内容过长，已截断）");
+    shortened
+}
+
+fn value_timestamp_ms(value: &Value) -> i64 {
+    match value.get("timestamp") {
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(0),
+        Some(Value::String(text)) => parse_datetime_ms(text).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn collect_block_texts(content: Option<&Value>, allowed: &[&str]) -> Vec<String> {
+    match content {
+        Some(Value::String(text)) => vec![text.clone()],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| {
+                let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+                if allowed.contains(&kind) {
+                    block.get("text").and_then(Value::as_str).map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn join_cleaned_user_blocks(blocks: &[String]) -> String {
+    blocks
+        .iter()
+        .map(|block| clean_text_keep_layout(block))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn join_trimmed(blocks: &[String]) -> String {
+    blocks
+        .iter()
+        .map(|block| block.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn runtime_reasoning_text(value: &Value) -> String {
+    for key in ["rawContent", "content"] {
+        let Some(items) = value.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        let joined = items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.is_empty() {
+            return joined;
+        }
+    }
+    String::new()
+}
+
+fn extract_tool_output(output: Option<&Value>) -> String {
+    match output {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.clone()),
+                _ => item.get("text").and_then(Value::as_str).map(str::to_string),
+            })
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Object(map)) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                return text.to_string();
+            }
+            if let Some(content) = map.get("content") {
+                if content.is_string() || content.is_array() {
+                    return extract_tool_output(Some(content));
+                }
+            }
+            output.map(Value::to_string).unwrap_or_default()
+        }
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+fn json_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// WorkBuddy / CodeBuddy runtime transcript JSONL.
+fn parse_runtime_jsonl_detail(path: &Path) -> Result<Vec<RawEvent>, String> {
+    let file = File::open(path).map_err(|err| format!("无法读取会话文件：{err}"))?;
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let timestamp = value_timestamp_ms(&value);
+        match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            "message" => match value.get("role").and_then(Value::as_str).unwrap_or("") {
+                "user" => {
+                    let blocks = collect_block_texts(value.get("content"), &["input_text", "text"]);
+                    let text = join_cleaned_user_blocks(&blocks);
+                    if !text.is_empty() {
+                        events.push(RawEvent::User { text, timestamp });
+                    }
+                }
+                "assistant" => {
+                    let blocks =
+                        collect_block_texts(value.get("content"), &["output_text", "text"]);
+                    let text = join_trimmed(&blocks);
+                    if !text.is_empty() {
+                        events.push(RawEvent::Text { text, timestamp });
+                    }
+                }
+                _ => {}
+            },
+            "reasoning" => {
+                let text = runtime_reasoning_text(&value);
+                if !text.is_empty() {
+                    events.push(RawEvent::Reasoning { text, timestamp });
+                }
+            }
+            "function_call" => {
+                let call_id = value
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let arguments = value
+                    .get("arguments")
+                    .map(json_text)
+                    .unwrap_or_default();
+                events.push(RawEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                    timestamp,
+                });
+            }
+            "function_call_result" => {
+                let call_id = value
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = value.get("name").and_then(Value::as_str).map(str::to_string);
+                let status = value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let text = extract_tool_output(value.get("output"));
+                events.push(RawEvent::ToolResult {
+                    call_id,
+                    name,
+                    arguments: String::new(),
+                    text,
+                    status,
+                    timestamp,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(events)
+}
+
+/// Claude Code transcript JSONL.
+fn parse_claude_jsonl_detail(path: &Path) -> Result<Vec<RawEvent>, String> {
+    let file = File::open(path).map_err(|err| format!("无法读取会话文件：{err}"))?;
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let timestamp = value_timestamp_ms(&value);
+        match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            "user" => {
+                let Some(content) = value
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                else {
+                    continue;
+                };
+                match content {
+                    Value::String(text) => {
+                        let cleaned = clean_text_keep_layout(text);
+                        if !cleaned.is_empty() {
+                            events.push(RawEvent::User {
+                                text: cleaned,
+                                timestamp,
+                            });
+                        }
+                    }
+                    Value::Array(blocks) => {
+                        let mut user_parts = Vec::new();
+                        for block in blocks {
+                            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "text" => {
+                                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                        let cleaned = clean_text_keep_layout(text);
+                                        if !cleaned.is_empty() {
+                                            user_parts.push(cleaned);
+                                        }
+                                    }
+                                }
+                                "tool_result" => {
+                                    let call_id = block
+                                        .get("tool_use_id")
+                                        .or_else(|| block.get("toolUseId"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let text = claude_tool_result_text(block.get("content"));
+                                    let status = (block.get("is_error").and_then(Value::as_bool)
+                                        == Some(true))
+                                    .then(|| "error".to_string());
+                                    events.push(RawEvent::ToolResult {
+                                        call_id,
+                                        name: None,
+                                        arguments: String::new(),
+                                        text,
+                                        status,
+                                        timestamp,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !user_parts.is_empty() {
+                            events.push(RawEvent::User {
+                                text: user_parts.join("\n"),
+                                timestamp,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let Some(blocks) = value
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                events.push(RawEvent::Text {
+                                    text: text.to_string(),
+                                    timestamp,
+                                });
+                            }
+                        }
+                        "thinking" => {
+                            if let Some(text) = block
+                                .get("thinking")
+                                .or_else(|| block.get("text"))
+                                .and_then(Value::as_str)
+                            {
+                                events.push(RawEvent::Reasoning {
+                                    text: text.to_string(),
+                                    timestamp,
+                                });
+                            }
+                        }
+                        "tool_use" => {
+                            let call_id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let arguments = block
+                                .get("input")
+                                .map(json_text)
+                                .unwrap_or_default();
+                            events.push(RawEvent::ToolCall {
+                                call_id,
+                                name,
+                                arguments,
+                                timestamp,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(events)
+}
+
+fn claude_tool_result_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.clone()),
+                _ => item.get("text").and_then(Value::as_str).map(str::to_string),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Codex rollout JSONL. `event_msg` carries the visible dialogue (the same text
+/// is mirrored in `response_item` messages, so those are skipped); tool calls
+/// and their outputs only exist as `response_item` entries.
+fn parse_codex_jsonl_detail(path: &Path) -> Result<Vec<RawEvent>, String> {
+    let file = File::open(path).map_err(|err| format!("无法读取会话文件：{err}"))?;
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(payload) = value.get("payload") else {
+            continue;
+        };
+        let timestamp = value_timestamp_ms(&value);
+        match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            "event_msg" => match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+                "user_message" => {
+                    if let Some(message) = payload.get("message").and_then(Value::as_str) {
+                        let cleaned = clean_text_keep_layout(message);
+                        if !cleaned.is_empty() {
+                            events.push(RawEvent::User {
+                                text: cleaned,
+                                timestamp,
+                            });
+                        }
+                    }
+                }
+                "agent_message" => {
+                    if let Some(message) = payload.get("message").and_then(Value::as_str) {
+                        events.push(RawEvent::Text {
+                            text: message.to_string(),
+                            timestamp,
+                        });
+                    }
+                }
+                "agent_reasoning" => {
+                    if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                        events.push(RawEvent::Reasoning {
+                            text: text.to_string(),
+                            timestamp,
+                        });
+                    }
+                }
+                _ => {}
+            },
+            "response_item" => {
+                let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                let call_id = payload
+                    .get("call_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match payload_type {
+                    "function_call" | "custom_tool_call" => {
+                        let name = payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let arguments = payload
+                            .get("arguments")
+                            .or_else(|| payload.get("input"))
+                            .map(json_text)
+                            .unwrap_or_default();
+                        events.push(RawEvent::ToolCall {
+                            call_id,
+                            name,
+                            arguments,
+                            timestamp,
+                        });
+                    }
+                    "local_shell_call" | "web_search_call" => {
+                        let name = if payload_type == "local_shell_call" {
+                            "shell"
+                        } else {
+                            "web_search"
+                        }
+                        .to_string();
+                        let arguments = payload
+                            .get("action")
+                            .or_else(|| payload.get("query"))
+                            .map(json_text)
+                            .unwrap_or_default();
+                        events.push(RawEvent::ToolCall {
+                            call_id,
+                            name,
+                            arguments,
+                            timestamp,
+                        });
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        let text = extract_tool_output(payload.get("output"));
+                        events.push(RawEvent::ToolResult {
+                            call_id,
+                            name: None,
+                            arguments: String::new(),
+                            text,
+                            status: None,
+                            timestamp,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(events)
+}
+
+/// Antigravity / Antigravity CLI store each conversation in its own SQLite DB;
+/// `steps.step_payload` is a protobuf message whose schema is not published.
+/// Only the handful of stable fields needed for the transcript are decoded here.
+#[derive(Clone, Copy)]
+enum PbValue<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+fn pb_varint(data: &[u8], start: usize) -> Option<(u64, usize)> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    let mut index = start;
+    while index < data.len() && shift < 64 {
+        let byte = data[index];
+        index += 1;
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some((result, index));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn pb_fields(data: &[u8]) -> Option<Vec<(u32, PbValue<'_>)>> {
+    let mut fields = Vec::new();
+    let mut index = 0usize;
+    while index < data.len() {
+        let (key, next) = pb_varint(data, index)?;
+        index = next;
+        let field = (key >> 3) as u32;
+        let wire = key & 0x7;
+        if field == 0 || field > 100_000 {
+            return None;
+        }
+        match wire {
+            0 => {
+                let (value, next) = pb_varint(data, index)?;
+                index = next;
+                fields.push((field, PbValue::Varint(value)));
+            }
+            1 => {
+                let end = index.checked_add(8)?;
+                if end > data.len() {
+                    return None;
+                }
+                let value = u64::from_le_bytes(data[index..end].try_into().ok()?);
+                index = end;
+                fields.push((field, PbValue::Varint(value)));
+            }
+            2 => {
+                let (length, next) = pb_varint(data, index)?;
+                index = next;
+                let length = usize::try_from(length).ok()?;
+                let end = index.checked_add(length)?;
+                if end > data.len() {
+                    return None;
+                }
+                fields.push((field, PbValue::Bytes(&data[index..end])));
+                index = end;
+            }
+            5 => {
+                let end = index.checked_add(4)?;
+                if end > data.len() {
+                    return None;
+                }
+                let value = u32::from_le_bytes(data[index..end].try_into().ok()?) as u64;
+                index = end;
+                fields.push((field, PbValue::Varint(value)));
+            }
+            _ => return None,
+        }
+    }
+    Some(fields)
+}
+
+fn pb_field_bytes<'a>(data: &'a [u8], field: u32) -> Vec<&'a [u8]> {
+    pb_fields(data)
+        .map(|fields| {
+            fields
+                .into_iter()
+                .filter_map(|(number, value)| match (number == field, value) {
+                    (true, PbValue::Bytes(bytes)) => Some(bytes),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pb_first_bytes<'a>(data: &'a [u8], field: u32) -> Option<&'a [u8]> {
+    pb_field_bytes(data, field).into_iter().next()
+}
+
+fn pb_string(data: &[u8], field: u32) -> Option<String> {
+    pb_field_bytes(data, field)
+        .into_iter()
+        .find_map(|bytes| std::str::from_utf8(bytes).ok().map(str::to_string))
+}
+
+fn pb_varint_field(data: &[u8], field: u32) -> Option<u64> {
+    pb_fields(data)?
+        .into_iter()
+        .find_map(|(number, value)| match (number == field, value) {
+            (true, PbValue::Varint(value)) => Some(value),
+            _ => None,
+        })
+}
+
+fn antigravity_step_timestamp(payload: &[u8]) -> i64 {
+    let Some(meta) = pb_first_bytes(payload, 5) else {
+        return 0;
+    };
+    let Some(time) = pb_first_bytes(meta, 1).or_else(|| pb_first_bytes(meta, 32)) else {
+        return 0;
+    };
+    let seconds = pb_varint_field(time, 1).unwrap_or(0) as i64;
+    let nanos = pb_varint_field(time, 2).unwrap_or(0) as i64;
+    if seconds <= 0 {
+        0
+    } else {
+        seconds * 1000 + nanos / 1_000_000
+    }
+}
+
+fn antigravity_user_text(payload: &[u8]) -> String {
+    let Some(user_input) = pb_first_bytes(payload, 19) else {
+        return String::new();
+    };
+    if let Some(text) = pb_string(user_input, 2) {
+        if !text.trim().is_empty() {
+            return text;
+        }
+    }
+    if let Some(nested) = pb_first_bytes(user_input, 3) {
+        if let Some(text) = pb_string(nested, 1) {
+            if !text.trim().is_empty() {
+                return text;
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(nested) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_antigravity_db_detail(path: &Path) -> Result<Vec<RawEvent>, String> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|err| format!("无法读取 Antigravity 会话数据库：{err}"))?;
+    let mut stmt = match conn.prepare("SELECT step_type, step_payload FROM steps ORDER BY idx") {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(format!("无法读取 Antigravity 会话步骤：{err}")),
+    };
+    let rows = stmt
+        .query_map([], |row| {
+            let step_type = row.get::<_, Option<i64>>(0)?.unwrap_or(0);
+            let payload = row.get::<_, Option<Vec<u8>>>(1)?;
+            Ok((step_type, payload))
+        })
+        .map_err(|err| format!("无法读取 Antigravity 会话步骤：{err}"))?;
+
+    let mut events = Vec::new();
+    for row in rows.flatten() {
+        let (step_type, Some(payload)) = row else {
+            continue;
+        };
+        let timestamp = antigravity_step_timestamp(&payload);
+        match step_type {
+            14 => {
+                let text = clean_text_keep_layout(&antigravity_user_text(&payload));
+                if !text.is_empty() {
+                    events.push(RawEvent::User { text, timestamp });
+                }
+            }
+            15 => {
+                let Some(output) = pb_first_bytes(&payload, 20) else {
+                    continue;
+                };
+                if let Some(thought) = pb_string(output, 3) {
+                    if !thought.trim().is_empty() {
+                        events.push(RawEvent::Reasoning {
+                            text: thought,
+                            timestamp,
+                        });
+                    }
+                }
+                for call in pb_field_bytes(output, 7) {
+                    let call_id = pb_string(call, 1).unwrap_or_default();
+                    let name = pb_string(call, 2).unwrap_or_default();
+                    let arguments = pb_string(call, 3).unwrap_or_default();
+                    if !name.is_empty() || !call_id.is_empty() {
+                        events.push(RawEvent::ToolCall {
+                            call_id,
+                            name,
+                            arguments,
+                            timestamp,
+                        });
+                    }
+                }
+                let text = pb_string(output, 1)
+                    .filter(|text| !text.trim().is_empty())
+                    .or_else(|| {
+                        pb_string(output, 8).filter(|text| !text.trim().is_empty())
+                    });
+                if let Some(text) = text {
+                    events.push(RawEvent::Text { text, timestamp });
+                }
+            }
+            132 => {
+                let tool_call = pb_first_bytes(&payload, 5)
+                    .and_then(|meta| pb_first_bytes(meta, 4));
+                let (call_id, name, arguments) = if let Some(call) = tool_call {
+                    (
+                        pb_string(call, 1).unwrap_or_default(),
+                        pb_string(call, 2).unwrap_or_default(),
+                        pb_string(call, 3).unwrap_or_default(),
+                    )
+                } else {
+                    (String::new(), String::new(), String::new())
+                };
+                let mut parts = Vec::new();
+                for entry in pb_field_bytes(&payload, 140) {
+                    for output in pb_field_bytes(entry, 2) {
+                        if let Some(text) = pb_string(output, 1) {
+                            if !text.trim().is_empty() {
+                                parts.push(text);
+                            }
+                        } else if let Ok(text) = std::str::from_utf8(output) {
+                            let text = text.trim();
+                            if !text.is_empty() {
+                                parts.push(text.to_string());
+                            }
+                        }
+                    }
+                }
+                events.push(RawEvent::ToolResult {
+                    call_id,
+                    name: (!name.trim().is_empty()).then_some(name),
+                    arguments,
+                    text: parts.join("\n"),
+                    status: None,
+                    timestamp,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(events)
 }
 
 // ---------------------------------------------------------------------------
@@ -733,29 +1882,43 @@ fn summarize_texts(texts: &[String]) -> Option<String> {
     }
 }
 
-/// Removes runtime-injected context blocks and collapses whitespace so only the
-/// actual prompt text remains.
-fn clean_text(raw: &str) -> String {
+const INJECTED_CONTEXT_TAGS: [&str; 11] = [
+    "system-reminder",
+    "environment_context",
+    "identity_context",
+    "user_info",
+    "additional-data",
+    "permissions",
+    "command-name",
+    "command-message",
+    "command-args",
+    "local-command-stdout",
+    "local-command-stderr",
+];
+
+fn strip_injected_context(raw: &str) -> String {
     let mut text = raw.to_string();
-    for tag in [
-        "system-reminder",
-        "environment_context",
-        "identity_context",
-        "user_info",
-        "additional-data",
-        "permissions",
-        "command-name",
-        "command-message",
-        "command-args",
-        "local-command-stdout",
-        "local-command-stderr",
-    ] {
+    for tag in INJECTED_CONTEXT_TAGS {
         text = remove_tag_block(&text, tag);
     }
     if let Some(inner) = inner_tag(&text, "user_query") {
         text = inner;
     }
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text
+}
+
+/// Removes runtime-injected context blocks and collapses whitespace so only the
+/// actual prompt text remains.
+fn clean_text(raw: &str) -> String {
+    strip_injected_context(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Same cleanup as `clean_text`, but keeps line breaks for transcript display.
+fn clean_text_keep_layout(raw: &str) -> String {
+    strip_injected_context(raw).trim().to_string()
 }
 
 fn inner_tag(text: &str, tag: &str) -> Option<String> {
@@ -1027,6 +2190,7 @@ mod tests {
                 project_path: normalize_project_path("D:/work/one"),
                 updated_at: 10,
                 turn_count: 1,
+                source_path: None,
             },
             SessionSummary {
                 session_id: "b".into(),
@@ -1034,6 +2198,7 @@ mod tests {
                 project_path: normalize_project_path("D:/work/two"),
                 updated_at: 30,
                 turn_count: 1,
+                source_path: None,
             },
             SessionSummary {
                 session_id: "c".into(),
@@ -1041,6 +2206,7 @@ mod tests {
                 project_path: normalize_project_path("d:\\work\\ONE"),
                 updated_at: 20,
                 turn_count: 1,
+                source_path: None,
             },
         ];
         let groups = group_sessions(sessions);
@@ -1049,5 +2215,302 @@ mod tests {
         assert_eq!(groups[1].sessions.len(), 2);
         assert_eq!(groups[1].sessions[0].session_id, "c");
         assert_eq!(groups[1].sessions[1].session_id, "a");
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ai-box-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pb_key(field: u32, wire: u32) -> Vec<u8> {
+        let mut value = (u64::from(field) << 3) | u64::from(wire);
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value > 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn pb_len(field: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = pb_key(field, 2);
+        let mut length = data.len() as u64;
+        loop {
+            let mut byte = (length & 0x7f) as u8;
+            length >>= 7;
+            if length > 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if length == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn pb_uint(field: u32, value: u64) -> Vec<u8> {
+        let mut out = pb_key(field, 0);
+        let mut value = value;
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value > 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn pb_join(parts: &[Vec<u8>]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    fn pb_step_meta(seconds: i64, nanos: i64, extra: Vec<Vec<u8>>) -> Vec<u8> {
+        let time = pb_join(&[pb_uint(1, seconds as u64), pb_uint(2, nanos as u64)]);
+        let mut meta_parts = vec![pb_len(1, &time)];
+        meta_parts.extend(extra);
+        pb_len(5, &pb_join(&meta_parts))
+    }
+
+    #[test]
+    fn builds_turns_pairs_tool_results_and_truncates() {
+        let events = vec![
+            RawEvent::User {
+                text: "第一轮问题".into(),
+                timestamp: 10,
+            },
+            RawEvent::ToolCall {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "a".repeat(MAX_TOOL_ARGUMENTS_CHARS + 10),
+                timestamp: 20,
+            },
+            RawEvent::ToolResult {
+                call_id: "c1".into(),
+                name: Some("read_file".into()),
+                arguments: String::new(),
+                text: "b".repeat(MAX_TOOL_RESULT_CHARS + 10),
+                status: Some("completed".into()),
+                timestamp: 30,
+            },
+            RawEvent::Text {
+                text: "done".into(),
+                timestamp: 40,
+            },
+            RawEvent::User {
+                text: "第二轮问题".into(),
+                timestamp: 50,
+            },
+        ];
+        let turns = build_turns(events);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].index, 1);
+        assert_eq!(turns[0].user_text, "第一轮问题");
+        assert_eq!(turns[0].user_time, 10);
+        assert_eq!(turns[0].events.len(), 2);
+        let tool = &turns[0].events[0];
+        assert_eq!(tool.kind, "tool");
+        assert_eq!(tool.name.as_deref(), Some("read_file"));
+        assert!(tool.result.as_ref().unwrap().contains("已截断"));
+        assert_eq!(tool.status.as_deref(), Some("completed"));
+        assert!(tool.arguments.as_ref().unwrap().chars().count() <= MAX_TOOL_ARGUMENTS_CHARS + 20);
+        assert_eq!(turns[0].events[1].kind, "text");
+        assert_eq!(turns[1].index, 2);
+        assert_eq!(turns[1].user_text, "第二轮问题");
+    }
+
+    #[test]
+    fn parses_runtime_jsonl_detail_turns() {
+        let dir = temp_dir("runtime-detail");
+        let file = dir.join("s1.jsonl");
+        let content = [
+            r#"{"type":"message","role":"user","timestamp":1000,"content":[{"type":"input_text","text":"<system-reminder data-role=\"user-context\">ctx</system-reminder>"},{"type":"input_text","text":"<user_query>修复登录 bug</user_query>"}]}"#,
+            r#"{"type":"reasoning","timestamp":1100,"rawContent":[{"type":"reasoning_text","text":"先看代码"}]}"#,
+            r#"{"type":"function_call","timestamp":1200,"callId":"c1","name":"read_file","arguments":"{\"path\":\"a.ts\"}"}"#,
+            r#"{"type":"function_call_result","timestamp":1300,"callId":"c1","name":"read_file","status":"completed","output":{"type":"text","text":"file body"}}"#,
+            r#"{"type":"message","role":"assistant","timestamp":1400,"content":[{"type":"output_text","text":"已修复"}]}"#,
+            r#"{"type":"message","role":"user","timestamp":1500,"content":[{"type":"input_text","text":"<user_query>再补一个测试</user_query>"}]}"#,
+        ]
+        .join("\n");
+        fs::write(&file, content).unwrap();
+
+        let events = parse_runtime_jsonl_detail(&file).unwrap();
+        let turns = build_turns(events);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].user_text, "修复登录 bug");
+        assert_eq!(turns[0].events.len(), 3);
+        assert_eq!(turns[0].events[0].kind, "reasoning");
+        assert_eq!(turns[0].events[0].text, "先看代码");
+        assert_eq!(turns[0].events[1].kind, "tool");
+        assert_eq!(turns[0].events[1].name.as_deref(), Some("read_file"));
+        assert_eq!(turns[0].events[1].result.as_deref(), Some("file body"));
+        assert_eq!(turns[0].events[2].kind, "text");
+        assert_eq!(turns[0].events[2].text, "已修复");
+        assert_eq!(turns[1].user_text, "再补一个测试");
+        assert_eq!(turns[1].events.len(), 0);
+
+        let summary = scan_runtime_jsonl(&file, "fallback").unwrap();
+        let serialized = serde_json::to_value(&summary).unwrap();
+        assert!(serialized.get("sourcePath").is_none());
+        assert_eq!(summary.summary, "修复登录 bug");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_claude_jsonl_detail_turns() {
+        let dir = temp_dir("claude-detail");
+        let file = dir.join("c1.jsonl");
+        let content = [
+            r#"{"type":"user","timestamp":"2026-07-14T03:28:18.703Z","message":{"role":"user","content":"<system-reminder>x</system-reminder>\n<user_query>hi there</user_query>"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-07-14T03:28:19.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"working"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-07-14T03:28:20.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"out"}]}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-07-14T03:28:21.000Z","message":{"role":"assistant","content":[{"type":"text","text":"finished"}]}}"#,
+            r#"{"type":"user","isSidechain":true,"timestamp":"2026-07-14T03:28:22.000Z","message":{"role":"user","content":"sidechain"}}"#,
+        ]
+        .join("\n");
+        fs::write(&file, content).unwrap();
+
+        let turns = build_turns(parse_claude_jsonl_detail(&file).unwrap());
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user_text, "hi there");
+        let kinds: Vec<&str> = turns[0].events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["reasoning", "text", "tool", "text"]);
+        assert_eq!(turns[0].events[0].text, "plan");
+        assert_eq!(turns[0].events[2].name.as_deref(), Some("Bash"));
+        assert_eq!(turns[0].events[2].result.as_deref(), Some("out"));
+        assert_eq!(turns[0].events[3].text, "finished");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_codex_jsonl_detail_turns() {
+        let dir = temp_dir("codex-detail");
+        let file = dir.join("rollout-s1.jsonl");
+        let content = [
+            r#"{"timestamp":"2026-07-14T03:28:18.703Z","type":"event_msg","payload":{"type":"user_message","message":"hi"}}"#,
+            r#"{"timestamp":"2026-07-14T03:28:19.000Z","type":"event_msg","payload":{"type":"agent_reasoning","text":"think"}}"#,
+            r#"{"timestamp":"2026-07-14T03:28:19.500Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}"#,
+            r#"{"timestamp":"2026-07-14T03:28:20.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{\"cmd\":\"ls\"}"}}"#,
+            r#"{"timestamp":"2026-07-14T03:28:21.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#,
+            r#"{"timestamp":"2026-07-14T03:28:22.000Z","type":"event_msg","payload":{"type":"agent_message","message":"done"}}"#,
+        ]
+        .join("\n");
+        fs::write(&file, content).unwrap();
+
+        let turns = build_turns(parse_codex_jsonl_detail(&file).unwrap());
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user_text, "hi");
+        let kinds: Vec<&str> = turns[0].events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["reasoning", "tool", "text"]);
+        assert_eq!(turns[0].events[1].result.as_deref(), Some("ok"));
+        assert_eq!(turns[0].events[2].text, "done");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_antigravity_steps_protobuf() {
+        let dir = temp_dir("ag-detail");
+        let db = dir.join("ag.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 0,
+                has_subtrajectory NUMERIC NOT NULL DEFAULT false,
+                metadata BLOB,
+                error_details BLOB,
+                permissions BLOB,
+                task_details BLOB,
+                render_info BLOB,
+                step_payload BLOB,
+                step_format INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+
+        // user step (type 14)
+        let user_payload = pb_join(&[
+            pb_step_meta(1_700_000_000, 100_000_000, vec![]),
+            pb_len(19, &pb_join(&[pb_len(2, "帮我看看这个 bug".as_bytes())])),
+        ]);
+        // assistant step with thinking + tool call (type 15)
+        let call_msg = pb_join(&[
+            pb_len(1, b"call_1"),
+            pb_len(2, b"read_file"),
+            pb_len(3, br#"{"Path":"a.ts"}"#),
+        ]);
+        let tool_step = pb_join(&[
+            pb_step_meta(1_700_000_001, 0, vec![]),
+            pb_len(
+                20,
+                &pb_join(&[
+                    pb_len(3, "先读文件".as_bytes()),
+                    pb_len(7, &call_msg),
+                ]),
+            ),
+        ]);
+        // executor result step (type 132)
+        let exec_meta = pb_join(&[
+            pb_len(1, &pb_join(&[pb_uint(1, 1_700_000_001), pb_uint(2, 0)])),
+            pb_len(4, &call_msg),
+        ]);
+        let result_entry = pb_join(&[pb_len(1, b"file content")]);
+        let exec_payload = pb_join(&[
+            pb_len(5, &exec_meta),
+            pb_len(140, &pb_join(&[pb_len(2, &result_entry)])),
+        ]);
+        // assistant final answer (type 15)
+        let final_step = pb_join(&[
+            pb_step_meta(1_700_000_002, 0, vec![]),
+            pb_len(20, &pb_join(&[pb_len(1, "已经处理好了".as_bytes())])),
+        ]);
+
+        for (idx, step_type, payload) in [
+            (0, 14, user_payload),
+            (1, 15, tool_step),
+            (2, 132, exec_payload),
+            (3, 15, final_step),
+        ] {
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, step_payload) VALUES (?1, ?2, ?3)",
+                rusqlite::params![idx, step_type, payload],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let turns = build_turns(parse_antigravity_db_detail(&db).unwrap());
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user_text, "帮我看看这个 bug");
+        assert_eq!(turns[0].user_time, 1_700_000_000_100);
+        let kinds: Vec<&str> = turns[0].events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["reasoning", "tool", "text"]);
+        assert_eq!(turns[0].events[0].text, "先读文件");
+        let tool = &turns[0].events[1];
+        assert_eq!(tool.name.as_deref(), Some("read_file"));
+        assert_eq!(tool.arguments.as_deref(), Some(r#"{"Path":"a.ts"}"#));
+        assert_eq!(tool.result.as_deref(), Some("file content"));
+        assert_eq!(turns[0].events[2].text, "已经处理好了");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
