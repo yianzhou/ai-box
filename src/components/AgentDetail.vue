@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AgentInfo,
   AgentInstallation,
   ConfigCategory,
+  ConfigEntry,
   SessionGroup,
   SessionSummary,
 } from "../types";
@@ -182,6 +184,38 @@ async function revealLocation(path: string) {
   }
 }
 
+async function openFile(path: string) {
+  try {
+    await invoke("open_path", { path });
+  } catch (err) {
+    console.error("无法打开该文件：", err);
+  }
+}
+
+function openConfigEntry(entry: ConfigEntry) {
+  if (entry.kind === "dir") {
+    return revealLocation(entry.path);
+  }
+  return openFile(entry.path);
+}
+
+function joinPath(parent: string, name: string): string {
+  const separator = parent.includes("\\") ? "\\" : "/";
+  return parent.endsWith(separator)
+    ? `${parent}${name}`
+    : `${parent}${separator}${name}`;
+}
+
+function openConfigItem(entry: ConfigEntry, item: string) {
+  return openFile(joinPath(entry.path, item));
+}
+
+function configEntryTitle(entry: ConfigEntry): string {
+  return entry.kind === "dir"
+    ? `在资源管理器中显示：${entry.path}`
+    : `打开文件：${entry.path}`;
+}
+
 function openSessionDetail(session: SessionSummary) {
   if (!props.agent) return;
   activeSession.value = { agentId: props.agent.id, session };
@@ -275,9 +309,49 @@ function closeSessionDetail() {
           >
             <span class="install-index" aria-hidden="true">{{ index + 1 }}</span>
             <div class="install-body">
-              <code class="install-path">{{ installation.installDir }}</code>
+              <button
+                type="button"
+                class="install-path-btn"
+                :title="`在资源管理器中显示：${installation.installDir}`"
+                @click="revealLocation(installation.installDir)"
+              >
+                <code class="install-path">{{ installation.installDir }}</code>
+                <svg class="config-open-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path
+                    d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h4.5A1.5 1.5 0 0 1 13.5 6.5v5A1.5 1.5 0 0 1 12 13H3.5A1.5 1.5 0 0 1 2 11.5z"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.3"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
               <p v-if="installation.executablePath" class="install-meta">
-                可执行文件：<code class="meta-code">{{ installation.executablePath }}</code>
+                可执行文件：
+                <button
+                  type="button"
+                  class="meta-link-btn"
+                  :title="`在资源管理器中显示：${installation.executablePath}`"
+                  @click="revealLocation(installation.executablePath)"
+                >
+                  <code class="meta-code">{{ installation.executablePath }}</code>
+                  <svg class="config-open-icon" viewBox="0 0 16 16" aria-hidden="true">
+                    <path
+                      d="M9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6z"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M9 2.5V6h3.5"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
               </p>
               <p class="install-meta">{{ sourceLabel(installation.source) }}</p>
             </div>
@@ -328,13 +402,39 @@ function closeSessionDetail() {
                 <button
                   type="button"
                   class="config-path-btn"
-                  :title="`在资源管理器中显示：${entry.path}`"
-                  @click="revealLocation(entry.path)"
+                  :title="configEntryTitle(entry)"
+                  @click="openConfigEntry(entry)"
                 >
                   <code class="config-path">{{ entry.path }}</code>
-                  <svg class="config-open-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <svg
+                    v-if="entry.kind === 'dir'"
+                    class="config-open-icon"
+                    viewBox="0 0 16 16"
+                    aria-hidden="true"
+                  >
                     <path
                       d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h4.5A1.5 1.5 0 0 1 13.5 6.5v5A1.5 1.5 0 0 1 12 13H3.5A1.5 1.5 0 0 1 2 11.5z"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                  <svg
+                    v-else
+                    class="config-open-icon"
+                    viewBox="0 0 16 16"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6z"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M9 2.5V6h3.5"
                       fill="none"
                       stroke="currentColor"
                       stroke-width="1.3"
@@ -344,13 +444,20 @@ function closeSessionDetail() {
                 </button>
 
                 <div v-if="entry.items.length" class="config-items">
-                  <span
-                    v-for="item in entry.items"
-                    :key="item"
-                    class="config-item"
-                  >
-                    {{ item }}
-                  </span>
+                  <template v-for="item in entry.items" :key="item">
+                    <button
+                      v-if="entry.kind === 'dir'"
+                      type="button"
+                      class="config-item config-item-btn"
+                      :title="`打开：${joinPath(entry.path, item)}`"
+                      @click="openConfigItem(entry, item)"
+                    >
+                      {{ item }}
+                    </button>
+                    <span v-else class="config-item">
+                      {{ item }}
+                    </span>
+                  </template>
                 </div>
                 <p v-else-if="entry.kind === 'dir'" class="config-empty">空目录</p>
               </li>
@@ -452,13 +559,39 @@ function closeSessionDetail() {
                   <button
                     type="button"
                     class="config-path-btn"
-                    :title="`在资源管理器中显示：${entry.path}`"
-                    @click="revealLocation(entry.path)"
+                    :title="configEntryTitle(entry)"
+                    @click="openConfigEntry(entry)"
                   >
                     <code class="config-path">{{ entry.path }}</code>
-                    <svg class="config-open-icon" viewBox="0 0 16 16" aria-hidden="true">
+                    <svg
+                      v-if="entry.kind === 'dir'"
+                      class="config-open-icon"
+                      viewBox="0 0 16 16"
+                      aria-hidden="true"
+                    >
                       <path
                         d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h4.5A1.5 1.5 0 0 1 13.5 6.5v5A1.5 1.5 0 0 1 12 13H3.5A1.5 1.5 0 0 1 2 11.5z"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.3"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <svg
+                      v-else
+                      class="config-open-icon"
+                      viewBox="0 0 16 16"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6z"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.3"
+                        stroke-linejoin="round"
+                      />
+                      <path
+                        d="M9 2.5V6h3.5"
                         fill="none"
                         stroke="currentColor"
                         stroke-width="1.3"
@@ -468,13 +601,20 @@ function closeSessionDetail() {
                   </button>
 
                   <div v-if="entry.items.length" class="config-items">
-                    <span
-                      v-for="item in entry.items"
-                      :key="item"
-                      class="config-item"
-                    >
-                      {{ item }}
-                    </span>
+                    <template v-for="item in entry.items" :key="item">
+                      <button
+                        v-if="entry.kind === 'dir'"
+                        type="button"
+                        class="config-item config-item-btn"
+                        :title="`打开：${joinPath(entry.path, item)}`"
+                        @click="openConfigItem(entry, item)"
+                      >
+                        {{ item }}
+                      </button>
+                      <span v-else class="config-item">
+                        {{ item }}
+                      </span>
+                    </template>
                   </div>
                   <p v-else-if="entry.kind === 'dir'" class="config-empty">空目录</p>
                 </li>
@@ -944,15 +1084,40 @@ function closeSessionDetail() {
   gap: 6px;
 }
 
-.install-path {
-  display: block;
+.install-path-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
   padding: 8px 10px;
   border-radius: 8px;
   background: var(--code-bg);
-  color: var(--text);
+  text-align: left;
+  transition: background-color 0.15s ease;
+}
+
+.install-path-btn:hover {
+  background: var(--selected);
+}
+
+.install-path-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.install-path-btn:hover .install-path,
+.install-path-btn:hover .config-open-icon {
+  color: var(--accent);
+}
+
+.install-path {
+  flex: 1;
+  min-width: 0;
   font-size: 12.5px;
   line-height: 1.5;
+  color: var(--text);
   word-break: break-all;
+  transition: color 0.15s ease;
 }
 
 .install-meta {
@@ -963,9 +1128,41 @@ function closeSessionDetail() {
   word-break: break-all;
 }
 
+.meta-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0;
+  color: inherit;
+  vertical-align: bottom;
+  transition: color 0.15s ease;
+}
+
+.meta-link-btn .meta-code {
+  word-break: break-all;
+}
+
+.meta-link-btn .config-open-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.meta-link-btn:hover,
+.meta-link-btn:hover .meta-code {
+  color: var(--accent);
+}
+
+.meta-link-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
 .meta-code {
   font-size: 11.5px;
   color: var(--text-2);
+  transition: color 0.15s ease;
 }
 
 .empty {
@@ -1090,6 +1287,20 @@ function closeSessionDetail() {
   font-size: 11.5px;
   line-height: 1.6;
   word-break: break-all;
+}
+
+.config-item-btn {
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.config-item-btn:hover {
+  background: var(--selected);
+  color: var(--accent);
+}
+
+.config-item-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .config-empty {
