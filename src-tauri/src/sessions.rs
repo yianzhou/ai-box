@@ -865,7 +865,6 @@ struct AntigravityRow {
     step_count: i64,
     last_modified_time: String,
     workspace_uris: String,
-    source: String,
 }
 
 fn antigravity_sessions(is_cli: bool) -> Result<Vec<SessionSummary>, String> {
@@ -886,7 +885,7 @@ fn antigravity_sessions(is_cli: bool) -> Result<Vec<SessionSummary>, String> {
         .map_err(|err| format!("无法读取 Antigravity 会话数据库：{err}"))?;
     let mut stmt = match conn.prepare(
         "SELECT conversation_id, title, preview, step_count, last_modified_time, \
-         workspace_uris, source FROM conversation_summaries",
+         workspace_uris FROM conversation_summaries",
     ) {
         Ok(stmt) => stmt,
         Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
@@ -901,19 +900,24 @@ fn antigravity_sessions(is_cli: bool) -> Result<Vec<SessionSummary>, String> {
                 step_count: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 last_modified_time: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
                 workspace_uris: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                source: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
             })
         })
         .map_err(|err| format!("无法读取 Antigravity 会话记录：{err}"))?;
 
     let mut sessions = Vec::new();
     for row in rows.flatten() {
-        if row.conversation_id.trim().is_empty() {
+        let conversation_id = row.conversation_id.trim().to_string();
+        if conversation_id.is_empty() {
             continue;
         }
-        // The desktop database also aggregates rows written by the CLI; skip those
-        // so each Agent only lists its own sessions.
-        if !is_cli && row.source.to_ascii_uppercase().contains("CLI") {
+        // Both summary databases mirror every conversation (desktop and CLI alike),
+        // so the `source` column is not reliable for telling them apart. A session
+        // truly belongs to this Agent only when its per-conversation DB exists in
+        // this Agent's own `conversations` directory.
+        let conversation_db = data_dir
+            .join("conversations")
+            .join(format!("{conversation_id}.db"));
+        if !conversation_db.is_file() {
             continue;
         }
         let Some(updated_at) = parse_datetime_ms(&row.last_modified_time) else {
@@ -925,17 +929,13 @@ fn antigravity_sessions(is_cli: bool) -> Result<Vec<SessionSummary>, String> {
         } else {
             truncate_summary(&title)
         };
-        let conversation_id = row.conversation_id.trim().to_string();
-        let conversation_db = data_dir
-            .join("conversations")
-            .join(format!("{conversation_id}.db"));
         sessions.push(SessionSummary {
             session_id: conversation_id,
             summary,
             project_path: antigravity_project_path(&row.workspace_uris),
             updated_at,
             turn_count: row.step_count.clamp(0, u32::MAX as i64) as u32,
-            source_path: conversation_db.is_file().then_some(conversation_db),
+            source_path: Some(conversation_db),
         });
     }
     Ok(sessions)
