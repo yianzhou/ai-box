@@ -40,6 +40,9 @@ const displayTurnCount = computed(() =>
 const remainingTurns = computed(() =>
   Math.max(totalTurns.value - turns.value.length, 0),
 );
+const turnViews = computed(() =>
+  turns.value.map((turn) => ({ turn, stats: computeTurnStats(turn) })),
+);
 
 function pad(value: number): string {
   return String(value).padStart(2, "0");
@@ -50,6 +53,75 @@ function formatDateTime(ms: number): string {
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return "未知时间";
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+interface ToolUsage {
+  name: string;
+  count: number;
+}
+
+interface TurnStats {
+  toolCalls: number;
+  reasoning: number;
+  replies: number;
+  toolErrors: number;
+  durationMs: number;
+  toolUsage: ToolUsage[];
+}
+
+function computeTurnStats(turn: SessionTurn): TurnStats {
+  let toolCalls = 0;
+  let reasoning = 0;
+  let replies = 0;
+  let toolErrors = 0;
+  let lastTimestamp = 0;
+  const usage = new Map<string, number>();
+
+  for (const event of turn.events) {
+    if (event.kind === "tool") {
+      toolCalls += 1;
+      const name = event.name?.trim() || "未知工具";
+      usage.set(name, (usage.get(name) ?? 0) + 1);
+      if (event.status && event.status !== "completed") {
+        toolErrors += 1;
+      }
+    } else if (event.kind === "reasoning") {
+      reasoning += 1;
+    } else if (event.kind === "text") {
+      replies += 1;
+    }
+    if (event.timestamp > lastTimestamp) {
+      lastTimestamp = event.timestamp;
+    }
+  }
+
+  const durationMs =
+    turn.userTime > 0 && lastTimestamp > turn.userTime
+      ? lastTimestamp - turn.userTime
+      : 0;
+  const toolUsage = Array.from(usage, ([name, count]) => ({
+    name,
+    count,
+  })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+  return {
+    toolCalls,
+    reasoning,
+    replies,
+    toolErrors,
+    durationMs,
+    toolUsage,
+  };
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms} 毫秒`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)} 秒`;
+  const totalSeconds = Math.round(seconds);
+  const minutes = Math.floor(totalSeconds / 60);
+  const rest = totalSeconds % 60;
+  return `${minutes} 分 ${pad(rest)} 秒`;
 }
 
 async function loadPage(offset: number, append: boolean) {
@@ -257,7 +329,7 @@ onBeforeUnmount(() => {
           <template v-else>
             <ol class="turns">
               <li
-                v-for="turn in turns"
+                v-for="{ turn, stats } in turnViews"
                 :key="turn.index"
                 class="turn"
               >
@@ -269,6 +341,48 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
                 <p v-if="turn.userText" class="user-text">{{ turn.userText }}</p>
+
+                <div class="turn-stats">
+                  <span class="stat-chip">
+                    工具调用
+                    <strong>{{ stats.toolCalls }}</strong>
+                    次
+                  </span>
+                  <span class="stat-chip">
+                    思考过程
+                    <strong>{{ stats.reasoning }}</strong>
+                    次
+                  </span>
+                  <span class="stat-chip">
+                    文本回复
+                    <strong>{{ stats.replies }}</strong>
+                    段
+                  </span>
+                  <span
+                    v-if="stats.toolErrors"
+                    class="stat-chip stat-chip-danger"
+                  >
+                    工具异常
+                    <strong>{{ stats.toolErrors }}</strong>
+                    次
+                  </span>
+                  <span v-if="stats.durationMs" class="stat-chip">
+                    耗时
+                    <strong>{{ formatDuration(stats.durationMs) }}</strong>
+                  </span>
+                </div>
+
+                <div v-if="stats.toolUsage.length" class="tool-usage">
+                  <span class="tool-usage-label">工具明细</span>
+                  <span
+                    v-for="item in stats.toolUsage"
+                    :key="item.name"
+                    class="tool-usage-item"
+                  >
+                    <code class="tool-usage-name">{{ item.name }}</code>
+                    <span class="tool-usage-count">×{{ item.count }}</span>
+                  </span>
+                </div>
 
                 <div
                   v-for="(event, eventIndex) in turn.events"
@@ -663,6 +777,80 @@ onBeforeUnmount(() => {
   color: var(--text);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.turn-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.stat-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--muted-soft);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.stat-chip strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.stat-chip-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.stat-chip-danger strong {
+  color: var(--danger);
+}
+
+.tool-usage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  margin-top: 7px;
+}
+
+.tool-usage-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.tool-usage-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.tool-usage-name {
+  font-size: 11px;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.tool-usage-count {
+  flex: none;
+  font-weight: 600;
+  color: var(--text);
 }
 
 .event {
