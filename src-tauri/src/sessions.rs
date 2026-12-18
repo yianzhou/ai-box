@@ -810,6 +810,12 @@ fn codebuddy_sessions() -> Result<Vec<SessionSummary>, String> {
         } else {
             row.created_at
         };
+        // CodeBuddy 在启动 / 新开空窗口时会写入 Pending 占位会话：无标题、无消息、
+        // 转录文件为 0 字节（runtime_session_files 已跳过空文件，故 source_path 为 None）。
+        // 这类记录没有任何可展示的信息，直接丢弃。
+        if summary.is_empty() && turn_count == 0 {
+            continue;
+        }
         sessions.push(SessionSummary {
             session_id: row.id,
             summary,
