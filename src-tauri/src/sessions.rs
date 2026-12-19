@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::State;
 
-use crate::agents::{claude_root, codex_home, home_dir};
+use crate::agents::{claude_root, codex_home, dsh_home, home_dir};
 
 const UNKNOWN_PROJECT: &str = "未知项目";
 const MAX_SUMMARY_CHARS: usize = 120;
@@ -154,6 +154,7 @@ pub fn list_agent_sessions(
         "claude-code" => claude_sessions(),
         "codebuddy" => codebuddy_sessions()?,
         "codex" => codex_sessions(),
+        "deepseek-harness" => deepseek_harness_sessions(),
         "workbuddy" => workbuddy_sessions(),
         other => return Err(format!("未知的 Agent：{other}")),
     };
@@ -200,6 +201,7 @@ fn load_session_events(
         "workbuddy" | "codebuddy" => parse_runtime_jsonl_detail(&path),
         "claude-code" => parse_claude_jsonl_detail(&path),
         "codex" => parse_codex_jsonl_detail(&path),
+        "deepseek-harness" => parse_dsh_jsonl_detail(&path),
         "antigravity" | "antigravity-cli" => parse_antigravity_db_detail(&path),
         other => Err(format!("未知的 Agent：{other}")),
     }
@@ -272,6 +274,13 @@ fn resolve_session_source(
             } else {
                 Err("未找到该会话的数据库文件".to_string())
             }
+        }
+        "deepseek-harness" => {
+            let root = dsh_home()
+                .map(|home| home.join("sessions"))
+                .ok_or_else(|| "无法定位用户目录".to_string())?;
+            find_dsh_session_log(&root, session_id)
+                .ok_or_else(|| "未找到该会话的存储文件".to_string())
         }
         other => Err(format!("未知的 Agent：{other}")),
     }
@@ -463,6 +472,409 @@ fn scan_runtime_jsonl(path: &Path, fallback_project: &str) -> Option<SessionSumm
         turn_count: turns,
         source_path: Some(path.to_path_buf()),
     })
+}
+
+// ---------------------------------------------------------------------------
+// DeepSeek Harness sessions (`~/.dsh/sessions/<project>/<session>/session.v4.jsonl.zstd`)
+// ---------------------------------------------------------------------------
+
+const DSH_IMAGE_PLACEHOLDER: &str = "[图片]";
+
+fn deepseek_harness_sessions() -> Vec<SessionSummary> {
+    let Some(root) = dsh_home().map(|home| home.join("sessions")) else {
+        return Vec::new();
+    };
+    let Ok(projects) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut sessions = Vec::new();
+    for project in projects.flatten() {
+        let project_dir = project.path();
+        if !project_dir.is_dir() {
+            continue;
+        }
+        let Ok(dirs) = fs::read_dir(&project_dir) else {
+            continue;
+        };
+        for dir in dirs.flatten() {
+            let session_dir = dir.path();
+            if !session_dir.is_dir() {
+                continue;
+            }
+            let Some(log) = find_dsh_log(&session_dir) else {
+                continue;
+            };
+            if let Some(session) = scan_dsh_session(&log) {
+                sessions.push(session);
+            }
+        }
+    }
+    sessions
+}
+
+/// Picks the newest session log generation inside one session directory.
+fn find_dsh_log(session_dir: &Path) -> Option<PathBuf> {
+    for name in ["session.v4.jsonl.zstd", "session.v4.jsonl"] {
+        let candidate = session_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let entries = fs::read_dir(session_dir).ok()?;
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("session") && name.contains(".jsonl"))
+        })
+        .max_by(|a, b| a.file_name().cmp(&b.file_name()))
+}
+
+fn find_dsh_session_log(root: &Path, session_id: &str) -> Option<PathBuf> {
+    let projects = fs::read_dir(root).ok()?;
+    for project in projects.flatten() {
+        let project_dir = project.path();
+        if !project_dir.is_dir() {
+            continue;
+        }
+        if let Some(log) = find_dsh_log(&project_dir.join(session_id)) {
+            return Some(log);
+        }
+    }
+    // Directory names are encoded session ids, so fall back to the header id.
+    let projects = fs::read_dir(root).ok()?;
+    for project in projects.flatten() {
+        let project_dir = project.path();
+        if !project_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&project_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(log) = find_dsh_log(&entry.path()) else {
+                continue;
+            };
+            let header_id = read_dsh_session_lines(&log)
+                .into_iter()
+                .next()
+                .and_then(|line| serde_json::from_str::<Value>(&line).ok())
+                .and_then(|value| {
+                    value
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            if header_id.as_deref() == Some(session_id) {
+                return Some(log);
+            }
+        }
+    }
+    None
+}
+
+/// Reads a dsh session log. The file is JSONL compressed as concatenated zstd
+/// frames appended as the session grows; lines decoded before a torn tail frame
+/// are kept.
+fn read_dsh_session_lines(path: &Path) -> Vec<String> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let is_zstd = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zstd"));
+    let mut lines = Vec::new();
+    if is_zstd {
+        let Ok(mut file) = File::open(path) else {
+            return lines;
+        };
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            return lines;
+        }
+        // Split the concatenated container into frames and decode each one on its
+        // own, so a torn trailing frame never discards earlier frames.
+        let mut pending = String::new();
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let Ok(frame_size) =
+                zstd::zstd_safe::find_frame_compressed_size(&bytes[offset..])
+            else {
+                break;
+            };
+            if frame_size == 0 || offset + frame_size > bytes.len() {
+                break;
+            }
+            let Ok(decoded) = zstd::stream::decode_all(&bytes[offset..offset + frame_size])
+            else {
+                break;
+            };
+            offset += frame_size;
+            pending.push_str(&String::from_utf8_lossy(&decoded));
+            while let Some(newline) = pending.find('\n') {
+                let line = pending[..newline].trim().to_string();
+                if !line.is_empty() {
+                    lines.push(line);
+                }
+                pending.drain(..=newline);
+            }
+            // Each appended frame holds complete rows; a frame boundary also ends a row.
+            let tail = pending.trim().to_string();
+            pending.clear();
+            if !tail.is_empty() {
+                lines.push(tail);
+            }
+        }
+    } else {
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_string());
+            }
+        }
+    }
+    lines
+}
+
+fn dsh_event_time(value: &Value) -> i64 {
+    value
+        .get("time")
+        .and_then(Value::as_i64)
+        .filter(|time| *time > 0)
+        .unwrap_or(0)
+}
+
+fn dsh_is_user_authored(data: &Value) -> bool {
+    data.get("source")
+        .and_then(|source| source.get("kind"))
+        .and_then(Value::as_str)
+        == Some("user")
+}
+
+/// User-facing text of a dsh message. Injected context messages are excluded by
+/// the caller; image blocks become a placeholder so image-only turns stay visible.
+fn dsh_user_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => clean_text_keep_layout(text),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                "text" => block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(clean_text_keep_layout)
+                    .filter(|text| !text.is_empty()),
+                "image" => Some(DSH_IMAGE_PLACEHOLDER.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn scan_dsh_session(path: &Path) -> Option<SessionSummary> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let updated_at = modified_ms(&meta);
+    let lines = read_dsh_session_lines(path);
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut session_id = path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut project_path: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut first_summary: Option<String> = None;
+    let mut turns = 0u32;
+
+    for (index, line) in lines.iter().enumerate() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let data = value.get("data");
+        match kind {
+            "session" if index == 0 => {
+                if let Some(id) = value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    session_id = id.trim().to_string();
+                }
+                if let Some(cwd) = value
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|cwd| !cwd.trim().is_empty())
+                {
+                    project_path = Some(normalize_project_path(cwd));
+                }
+            }
+            "session/title" => {
+                if let Some(text) = data
+                    .and_then(|data| data.get("title"))
+                    .and_then(Value::as_str)
+                    .map(clean_text)
+                    .filter(|text| !text.is_empty())
+                {
+                    title = Some(truncate_summary(&text));
+                }
+            }
+            "user/message" => {
+                let Some(data) = data else {
+                    continue;
+                };
+                if !dsh_is_user_authored(data) {
+                    continue;
+                }
+                turns += 1;
+                if first_summary.is_none() {
+                    let text = dsh_user_text(data.get("content"));
+                    if let Some(summary) = summarize_texts(&[text]) {
+                        first_summary = Some(summary);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(SessionSummary {
+        session_id,
+        summary: title.or(first_summary).unwrap_or_default(),
+        project_path: project_path.unwrap_or_else(|| UNKNOWN_PROJECT.to_string()),
+        updated_at,
+        turn_count: turns,
+        source_path: Some(path.to_path_buf()),
+    })
+}
+
+fn parse_dsh_jsonl_detail(path: &Path) -> Result<Vec<RawEvent>, String> {
+    if !path.is_file() {
+        return Err("未找到该会话的存储文件".to_string());
+    }
+    let mut events = Vec::new();
+    for line in read_dsh_session_lines(path) {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let timestamp = dsh_event_time(&value);
+        let Some(data) = value.get("data") else {
+            continue;
+        };
+        match kind {
+            "user/message" => {
+                if !dsh_is_user_authored(data) {
+                    continue;
+                }
+                let text = dsh_user_text(data.get("content"));
+                if !text.trim().is_empty() {
+                    events.push(RawEvent::User { text, timestamp });
+                }
+            }
+            "assistant/message" => {
+                let Some(blocks) = data
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for block in blocks {
+                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "reasoning" => {
+                            if !text.trim().is_empty() {
+                                events.push(RawEvent::Reasoning {
+                                    text: text.to_string(),
+                                    timestamp,
+                                });
+                            }
+                        }
+                        "text" => {
+                            if !text.trim().is_empty() {
+                                events.push(RawEvent::Text {
+                                    text: text.to_string(),
+                                    timestamp,
+                                });
+                            }
+                        }
+                        // `tool-call` blocks mirror the dedicated `tool/call` events.
+                        _ => {}
+                    }
+                }
+            }
+            "tool/call" => {
+                let call_id = data
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let arguments = data.get("arguments").map(json_text).unwrap_or_default();
+                events.push(RawEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                    timestamp,
+                });
+            }
+            "tool/result" => {
+                let Some(message) = data.get("message") else {
+                    continue;
+                };
+                let call_id = message
+                    .get("toolCallId")
+                    .or_else(|| {
+                        message
+                            .get("source")
+                            .and_then(|source| source.get("callId"))
+                    })
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = collect_block_texts(message.get("content"), &["text"])
+                    .into_iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let status = (message.get("isError").and_then(Value::as_bool) == Some(true))
+                    .then(|| "error".to_string());
+                events.push(RawEvent::ToolResult {
+                    call_id,
+                    name: None,
+                    arguments: String::new(),
+                    text,
+                    status,
+                    timestamp,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(events)
 }
 
 // ---------------------------------------------------------------------------
@@ -2374,6 +2786,57 @@ mod tests {
         let serialized = serde_json::to_value(&summary).unwrap();
         assert!(serialized.get("sourcePath").is_none());
         assert_eq!(summary.summary, "修复登录 bug");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_and_parses_deepseek_harness_zstd_sessions() {
+        let dir = temp_dir("dsh-session");
+        let session_dir = dir.join("--tmp-demo--").join("session-abc");
+        fs::create_dir_all(&session_dir).unwrap();
+        let file = session_dir.join("session.v4.jsonl.zstd");
+        let rows = [
+            r#"{"type":"session","version":4,"id":"session-abc","createdAt":1792494039221,"cwd":"D:\\work\\demo"}"#,
+            r#"{"type":"user/message","seq":1,"time":1000,"data":{"content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":"修复登录 bug"}],"source":{"kind":"user"}}}"#,
+            r#"{"type":"user/message","seq":2,"time":1010,"data":{"content":[{"type":"text","text":"Current runtime context"}],"source":{"kind":"runtime-context"}}}"#,
+            r#"{"type":"session/title","seq":3,"time":1020,"data":{"title":"修复登录问题","source":{"kind":"provider"}}}"#,
+            r#"{"type":"assistant/message","seq":4,"time":1100,"data":{"message":{"role":"assistant","content":[{"type":"reasoning","text":"先看代码"},{"type":"text","text":"我来查一下"},{"type":"tool-call","id":"c1","name":"bash","arguments":"{}"}]}}}"#,
+            r#"{"type":"tool/call","seq":5,"time":1110,"data":{"callId":"c1","name":"bash","arguments":"{\"command\":\"ls\"}"}}"#,
+            r#"{"type":"tool/result","seq":6,"time":1120,"data":{"message":{"role":"tool","toolCallId":"c1","content":[{"type":"text","text":"file.ts"}],"isError":false}}}"#,
+            r#"{"type":"tool/call","seq":7,"time":1130,"data":{"callId":"c2","name":"read","arguments":"{}"}}"#,
+            r#"{"type":"tool/result","seq":8,"time":1140,"data":{"message":{"role":"tool","toolCallId":"c2","content":[{"type":"text","text":"Error: no such file"}],"isError":true}}}"#,
+            r#"{"type":"user/message","seq":9,"time":2000,"data":{"content":[{"type":"image","attachment":{"name":"a.png"}}],"source":{"kind":"user"}}}"#,
+        ];
+        // Two appended zstd frames followed by a torn trailing frame.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&zstd::stream::encode_all(rows[..5].join("\n").as_bytes(), 0).unwrap());
+        bytes.extend_from_slice(&zstd::stream::encode_all(rows[5..].join("\n").as_bytes(), 0).unwrap());
+        bytes.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01]);
+        fs::write(&file, bytes).unwrap();
+
+        let session = scan_dsh_session(&file).unwrap();
+        assert_eq!(session.session_id, "session-abc");
+        assert_eq!(session.summary, "修复登录问题");
+        assert_eq!(session.project_path, normalize_project_path(r"D:\work\demo"));
+        assert_eq!(session.turn_count, 2);
+
+        let turns = build_turns(parse_dsh_jsonl_detail(&file).unwrap());
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].user_text, "修复登录 bug");
+        assert_eq!(turns[0].user_time, 1000);
+        let kinds: Vec<&str> = turns[0].events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["reasoning", "text", "tool", "tool"]);
+        assert_eq!(turns[0].events[0].text, "先看代码");
+        assert_eq!(turns[0].events[1].text, "我来查一下");
+        assert_eq!(turns[0].events[2].name.as_deref(), Some("bash"));
+        assert_eq!(turns[0].events[2].arguments.as_deref(), Some(r#"{"command":"ls"}"#));
+        assert_eq!(turns[0].events[2].result.as_deref(), Some("file.ts"));
+        assert_eq!(turns[0].events[2].status, None);
+        assert_eq!(turns[0].events[3].status.as_deref(), Some("error"));
+        assert_eq!(turns[0].events[3].result.as_deref(), Some("Error: no such file"));
+        assert_eq!(turns[1].user_text, "[图片]");
+        assert_eq!(turns[1].user_time, 2000);
 
         let _ = fs::remove_dir_all(&dir);
     }

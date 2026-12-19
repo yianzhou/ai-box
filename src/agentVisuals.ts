@@ -27,6 +27,10 @@ const AGENT_VISUALS: Record<string, AgentVisual> = {
     monogram: "Cx",
     badge: "linear-gradient(135deg, #16b8a6, #0e8f80)",
   },
+  "deepseek-harness": {
+    monogram: "DS",
+    badge: "linear-gradient(135deg, #6b8cff, #4d6bfe)",
+  },
   workbuddy: {
     monogram: "WB",
     badge: "linear-gradient(135deg, #5b8cff, #7c5cff)",

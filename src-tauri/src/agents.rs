@@ -89,6 +89,12 @@ const AGENTS: &[AgentSpec] = &[
         npm_packages: &["@openai/codex"],
     },
     AgentSpec {
+        id: "deepseek-harness",
+        name: "DeepSeek Harness",
+        commands: &["dsh"],
+        npm_packages: &[],
+    },
+    AgentSpec {
         id: "workbuddy",
         name: "WorkBuddy",
         commands: &[],
@@ -250,6 +256,12 @@ fn resolve_package_root(executable: &Path, spec: &AgentSpec) -> Option<PathBuf> 
     if let Some(app) = app_bundle_root(&canonical) {
         return Some(app);
     }
+    // DeepSeek Harness bundles its CLI under `<install>/resources/runtime/cli/bin`.
+    if spec.id == "deepseek-harness" {
+        if let Some(root) = harness_install_root(executable).or_else(|| harness_install_root(&canonical)) {
+            return Some(root);
+        }
+    }
     // Symlink resolved into a node_modules package (npm / pnpm style).
     if let Some(package) = package_root_in_node_modules(&canonical, spec.npm_packages) {
         return Some(package);
@@ -281,6 +293,35 @@ fn app_bundle_root(path: &Path) -> Option<PathBuf> {
         if is_bundle {
             return Some(root);
         }
+    }
+    None
+}
+
+/// Returns the installation root for executables living under
+/// `<install>/resources/runtime/cli/bin` (DeepSeek Harness Windows layout).
+fn harness_install_root(path: &Path) -> Option<PathBuf> {
+    let components: Vec<Component<'_>> = path.components().collect();
+    for index in 0..components.len() {
+        let name = |offset: usize| -> Option<String> {
+            components
+                .get(index + offset)
+                .and_then(|component| match component {
+                    Component::Normal(value) => Some(value.to_string_lossy().to_lowercase()),
+                    _ => None,
+                })
+        };
+        let is_cli_bin = name(0).as_deref() == Some("resources")
+            && name(1).as_deref() == Some("runtime")
+            && name(2).as_deref() == Some("cli")
+            && name(3).as_deref() == Some("bin");
+        if !is_cli_bin || index == 0 {
+            continue;
+        }
+        let mut root = PathBuf::new();
+        for part in &components[..index] {
+            root.push(part.as_os_str());
+        }
+        return Some(root);
     }
     None
 }
@@ -475,6 +516,23 @@ fn push_known_candidates(spec: &AgentSpec, out: &mut Vec<PathBuf>) {
                 out.push(program_files.join("WorkBuddy").join("WorkBuddy.exe"));
             }
         }
+        "deepseek-harness" => {
+            if let Some(local) = &local_app_data {
+                out.push(
+                    local
+                        .join("Programs")
+                        .join("DeepSeek Harness")
+                        .join("DeepSeek Harness.exe"),
+                );
+            }
+            if let Some(program_files) = &program_files {
+                out.push(
+                    program_files
+                        .join("DeepSeek Harness")
+                        .join("DeepSeek Harness.exe"),
+                );
+            }
+        }
         _ => {}
     }
 }
@@ -539,6 +597,12 @@ fn push_known_candidates(spec: &AgentSpec, out: &mut Vec<PathBuf>) {
                 out.push(home.join("Applications").join("WorkBuddy.app"));
             }
         }
+        "deepseek-harness" => {
+            out.push(PathBuf::from("/Applications/DeepSeek Harness.app"));
+            if let Some(home) = &home {
+                out.push(home.join("Applications").join("DeepSeek Harness.app"));
+            }
+        }
         _ => {}
     }
 }
@@ -591,6 +655,10 @@ enum EntryProbe {
     File,
     JsonMcpServers,
     TomlMcpServers,
+    /// DeepSeek Harness profile patch (`cordis.patch.yml`): MCP server keys.
+    DshMcpServers,
+    /// DeepSeek Harness profile manifest (`package.json`): bundles + dependencies.
+    DshPlugins,
 }
 
 impl EntryPlan {
@@ -621,6 +689,20 @@ impl EntryPlan {
             probe: EntryProbe::TomlMcpServers,
         }
     }
+
+    fn dsh_mcp(path: PathBuf) -> Self {
+        Self {
+            path,
+            probe: EntryProbe::DshMcpServers,
+        }
+    }
+
+    fn dsh_plugins(path: PathBuf) -> Self {
+        Self {
+            path,
+            probe: EntryProbe::DshPlugins,
+        }
+    }
 }
 
 fn config_categories(spec: &AgentSpec) -> Vec<ConfigCategory> {
@@ -630,6 +712,7 @@ fn config_categories(spec: &AgentSpec) -> Vec<ConfigCategory> {
         "codex" => codex_config_plan(),
         "antigravity" => antigravity_config_plan(false),
         "antigravity-cli" => antigravity_config_plan(true),
+        "deepseek-harness" => deepseek_harness_config_plan(),
         "workbuddy" => workbuddy_config_plan(),
         _ => Vec::new(),
     };
@@ -816,6 +899,48 @@ fn codebuddy_config_plan() -> Vec<CategoryPlan> {
     ]
 }
 
+fn deepseek_harness_config_plan() -> Vec<CategoryPlan> {
+    let (Some(dsh_home), Some(agents_home)) = (dsh_home(), agents_home()) else {
+        return Vec::new();
+    };
+    let profile = dsh_home.join("profiles").join("desktop");
+    let patch = profile.join("cordis.patch.yml");
+    let manifest = profile.join("package.json");
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "全局规则",
+            entries: vec![
+                EntryPlan::file(dsh_home.join("AGENTS.md")),
+                EntryPlan::file(agents_home.join("AGENTS.md")),
+            ],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![
+                EntryPlan::dir(dsh_home.join("skills")),
+                EntryPlan::dir(agents_home.join("skills")),
+            ],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::dsh_mcp(patch.clone())],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![EntryPlan::dsh_plugins(manifest.clone())],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![EntryPlan::file(patch), EntryPlan::file(manifest)],
+        },
+    ]
+}
+
 fn workbuddy_config_plan() -> Vec<CategoryPlan> {
     let Some(user_home) = home_dir() else {
         return Vec::new();
@@ -857,6 +982,7 @@ fn project_config_categories(spec: &AgentSpec, root: &Path) -> Vec<ConfigCategor
         "codex" => codex_project_plan(root),
         "antigravity" => antigravity_project_plan(root, false),
         "antigravity-cli" => antigravity_project_plan(root, true),
+        "deepseek-harness" => deepseek_harness_project_plan(root),
         "workbuddy" => workbuddy_project_plan(root),
         _ => Vec::new(),
     };
@@ -1069,6 +1195,29 @@ fn workbuddy_project_plan(root: &Path) -> Vec<CategoryPlan> {
     ]
 }
 
+fn deepseek_harness_project_plan(root: &Path) -> Vec<CategoryPlan> {
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "项目规则",
+            entries: vec![
+                EntryPlan::file(root.join("AGENTS.md")),
+                EntryPlan::file(root.join("CLAUDE.md")),
+                EntryPlan::file(root.join("AGENTS.local.md")),
+                EntryPlan::file(root.join("CLAUDE.local.md")),
+            ],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![
+                EntryPlan::dir(root.join(".dsh").join("skills")),
+                EntryPlan::dir(root.join(".agents").join("skills")),
+            ],
+        },
+    ]
+}
+
 fn materialize_plan(plans: Vec<CategoryPlan>) -> Vec<ConfigCategory> {
     plans
         .into_iter()
@@ -1115,6 +1264,20 @@ fn materialize_entry(plan: EntryPlan) -> Option<ConfigEntry> {
                 Vec::new()
             } else {
                 toml_mcp_server_names(&plan.path)
+            }
+        }
+        EntryProbe::DshMcpServers => {
+            if is_dir {
+                Vec::new()
+            } else {
+                dsh_mcp_server_names(&plan.path)
+            }
+        }
+        EntryProbe::DshPlugins => {
+            if is_dir {
+                Vec::new()
+            } else {
+                dsh_plugin_names(&plan.path)
             }
         }
     };
@@ -1192,6 +1355,113 @@ fn toml_mcp_server_names(path: &Path) -> Vec<String> {
     names
 }
 
+/// Extracts MCP server names from a DeepSeek Harness profile patch. The MCP
+/// manager is patched as an entry whose `id` is `mcp` (or `mcp-manager`) with
+/// `config.servers.<name>` children.
+fn dsh_mcp_server_names(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut in_entry = false;
+    let mut entry_indent = 0usize;
+    let mut servers_indent: Option<usize> = None;
+    let mut child_indent: Option<usize> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if !in_entry {
+            if let Some(value) = trimmed.strip_prefix("- id:") {
+                let id = unquote_yaml_scalar(value.trim());
+                if id == "mcp" || id == "mcp-manager" {
+                    in_entry = true;
+                    entry_indent = indent;
+                    servers_indent = None;
+                    child_indent = None;
+                }
+            }
+            continue;
+        }
+        if indent <= entry_indent && trimmed.starts_with('-') {
+            break;
+        }
+        if let Some(servers_at) = servers_indent {
+            if indent <= servers_at {
+                servers_indent = None;
+                child_indent = None;
+            } else {
+                if child_indent.is_none() {
+                    child_indent = Some(indent);
+                }
+                if child_indent == Some(indent) {
+                    if let Some((key, _)) = trimmed.split_once(':') {
+                        let key = unquote_yaml_scalar(key.trim());
+                        if !key.is_empty() && !names.iter().any(|name| name == key) {
+                            names.push(key.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if indent > entry_indent && trimmed == "servers:" {
+            servers_indent = Some(indent);
+        }
+    }
+
+    names.sort();
+    names
+}
+
+fn unquote_yaml_scalar(raw: &str) -> &str {
+    let text = raw.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = text.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote)) {
+            return inner;
+        }
+    }
+    text
+}
+
+/// Lists the plugins of a DeepSeek Harness profile: installed `dependencies`
+/// plus the enabled `dsh.profile.bundles`.
+fn dsh_plugin_names(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    if let Some(deps) = value.get("dependencies").and_then(serde_json::Value::as_object) {
+        for key in deps.keys() {
+            if !key.trim().is_empty() && !names.iter().any(|name| name == key) {
+                names.push(key.clone());
+            }
+        }
+    }
+    if let Some(bundles) = value
+        .get("dsh")
+        .and_then(|value| value.get("profile"))
+        .and_then(|value| value.get("bundles"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for bundle in bundles {
+            if let Some(name) = bundle.as_str().map(str::trim).filter(|name| !name.is_empty()) {
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn home_dir() -> Option<PathBuf> {
     env::var_os("USERPROFILE")
@@ -1220,6 +1490,21 @@ pub(crate) fn codex_home() -> Option<PathBuf> {
         }
     }
     home_dir().map(|home| home.join(".codex"))
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    let raw = env::var_os(name)?;
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+pub(crate) fn dsh_home() -> Option<PathBuf> {
+    non_empty_env_path("DSH_HOME").or_else(|| home_dir().map(|home| home.join(".dsh")))
+}
+
+pub(crate) fn agents_home() -> Option<PathBuf> {
+    non_empty_env_path("DSH_AGENTS_HOME").or_else(|| home_dir().map(|home| home.join(".agents")))
 }
 
 #[cfg(test)]
@@ -1277,6 +1562,7 @@ mod tests {
                 "claude-code",
                 "codebuddy",
                 "codex",
+                "deepseek-harness",
                 "workbuddy"
             ]
         );
@@ -1335,6 +1621,7 @@ mod tests {
         fs::create_dir_all(root.join(".codebuddy").join("rules")).unwrap();
         fs::create_dir_all(root.join(".workbuddy").join("memory")).unwrap();
         fs::create_dir_all(root.join(".agents").join("plugins").join("demo-plugin")).unwrap();
+        fs::create_dir_all(root.join(".dsh").join("skills").join("dsh-skill")).unwrap();
         fs::write(root.join("AGENTS.md"), "# rules\n").unwrap();
         fs::write(root.join("CLAUDE.md"), "# rules\n").unwrap();
         fs::write(root.join(".codebuddy").join("rules").join("style.md"), "x").unwrap();
@@ -1365,6 +1652,13 @@ mod tests {
         assert_eq!(codex[1].kind, "plugins");
         assert_eq!(codex[1].entries[0].items, ["demo-plugin"]);
 
+        let harness =
+            inspect_project_config("deepseek-harness".to_string(), clean_path(&root)).unwrap();
+        let harness_kinds: Vec<&str> = harness.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(harness_kinds, ["global-rules", "skills"]);
+        assert_eq!(harness[0].entries[0].path, clean_path(&root.join("AGENTS.md")));
+        assert_eq!(harness[1].entries[0].items, ["dsh-skill"]);
+
         assert!(inspect_project_config("claude-code".to_string(), clean_path(&root.join("missing"))).is_err());
         assert!(inspect_project_config("unknown".to_string(), clean_path(&root)).is_err());
 
@@ -1390,5 +1684,62 @@ mod tests {
         assert_eq!(json_mcp_server_names(&json_path), vec!["alpha", "zap"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_deepseek_harness_profile_patch_and_manifest() {
+        let dir = env::temp_dir().join(format!("ai-box-dsh-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let patch = dir.join("cordis.patch.yml");
+        fs::write(
+            &patch,
+            "# comment\n- id: ui-chat\n  config:\n    transcriptView: detailed\n- id: mcp-manager\n  config:\n    servers:\n      github:\n        transport: stdio\n        command: npx\n      \"internal\":\n        transport: streamable-http\n        url: https://mcp.example.com/mcp\n- id: other\n  config:\n    servers:\n      ignored:\n        command: x\n",
+        )
+        .unwrap();
+        assert_eq!(dsh_mcp_server_names(&patch), vec!["github", "internal"]);
+
+        let manifest = dir.join("package.json");
+        fs::write(
+            &manifest,
+            r#"{"dependencies":{"dsh-cost-meter":"1.9.94","better-dsh-session-deletetool":"0.7.5"},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@deepseek-ai/dsh-web-app","dsh-cost-meter"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            dsh_plugin_names(&manifest),
+            vec![
+                "@deepseek-ai/dsh-base",
+                "@deepseek-ai/dsh-web-app",
+                "better-dsh-session-deletetool",
+                "dsh-cost-meter"
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_harness_cli_bin_back_to_install_root() {
+        assert_eq!(harness_install_root(Path::new("/usr/local/bin/dsh")), None);
+        #[cfg(target_os = "windows")]
+        {
+            let exe = Path::new(
+                r"C:\Users\me\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd",
+            );
+            assert_eq!(
+                harness_install_root(exe),
+                Some(PathBuf::from(
+                    r"C:\Users\me\AppData\Local\Programs\DeepSeek Harness"
+                ))
+            );
+        }
+        let unix_exe = Path::new(
+            "/home/me/DeepSeek Harness/resources/runtime/cli/bin/dsh",
+        );
+        assert_eq!(
+            harness_install_root(unix_exe),
+            Some(PathBuf::from("/home/me/DeepSeek Harness"))
+        );
     }
 }
