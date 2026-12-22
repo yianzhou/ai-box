@@ -31,6 +31,10 @@ const AGENT_VISUALS: Record<string, AgentVisual> = {
     monogram: "DS",
     badge: "linear-gradient(135deg, #6b8cff, #4d6bfe)",
   },
+  "github-copilot": {
+    monogram: "GC",
+    badge: "linear-gradient(135deg, #a371f7, #6e40c9)",
+  },
   workbuddy: {
     monogram: "WB",
     badge: "linear-gradient(135deg, #5b8cff, #7c5cff)",

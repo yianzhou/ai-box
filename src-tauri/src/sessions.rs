@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::State;
 
-use crate::agents::{claude_root, codex_home, dsh_home, home_dir};
+use crate::agents::{claude_root, codex_home, copilot_home, dsh_home, home_dir};
 
 const UNKNOWN_PROJECT: &str = "未知项目";
 const MAX_SUMMARY_CHARS: usize = 120;
@@ -155,6 +155,7 @@ pub fn list_agent_sessions(
         "codebuddy" => codebuddy_sessions()?,
         "codex" => codex_sessions(),
         "deepseek-harness" => deepseek_harness_sessions(),
+        "github-copilot" => copilot_sessions(),
         "workbuddy" => workbuddy_sessions(),
         other => return Err(format!("未知的 Agent：{other}")),
     };
@@ -202,6 +203,7 @@ fn load_session_events(
         "claude-code" => parse_claude_jsonl_detail(&path),
         "codex" => parse_codex_jsonl_detail(&path),
         "deepseek-harness" => parse_dsh_jsonl_detail(&path),
+        "github-copilot" => parse_copilot_jsonl_detail(&path),
         "antigravity" | "antigravity-cli" => parse_antigravity_db_detail(&path),
         other => Err(format!("未知的 Agent：{other}")),
     }
@@ -280,6 +282,17 @@ fn resolve_session_source(
                 .map(|home| home.join("sessions"))
                 .ok_or_else(|| "无法定位用户目录".to_string())?;
             find_dsh_session_log(&root, session_id)
+                .ok_or_else(|| "未找到该会话的存储文件".to_string())
+        }
+        "github-copilot" => {
+            let root = copilot_home()
+                .map(|home| home.join("session-state"))
+                .ok_or_else(|| "无法定位用户目录".to_string())?;
+            let direct = root.join(session_id).join("events.jsonl");
+            if direct.is_file() {
+                return Ok(direct);
+            }
+            find_copilot_events(&root, session_id)
                 .ok_or_else(|| "未找到该会话的存储文件".to_string())
         }
         other => Err(format!("未知的 Agent：{other}")),
@@ -1147,6 +1160,341 @@ fn scan_codex_jsonl(path: &Path) -> Option<SessionSummary> {
         turn_count,
         source_path: Some(path.to_path_buf()),
     })
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Copilot CLI sessions (`~/.copilot/session-state/<id>/events.jsonl`)
+// ---------------------------------------------------------------------------
+
+fn copilot_sessions() -> Vec<SessionSummary> {
+    let Some(home) = copilot_home() else {
+        return Vec::new();
+    };
+    let root = home.join("session-state");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let dir = entry.path();
+            if dir.is_dir() {
+                scan_copilot_session(&dir)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn find_copilot_events(root: &Path, session_id: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let events = dir.join("events.jsonl");
+        if !events.is_file() {
+            continue;
+        }
+        if dir.file_name().and_then(|name| name.to_str()) == Some(session_id)
+            || copilot_session_id(&events).as_deref() == Some(session_id)
+        {
+            return Some(events);
+        }
+    }
+    None
+}
+
+/// Reads the session id from the first `session.start` record of an events log.
+fn copilot_session_id(events_path: &Path) -> Option<String> {
+    let file = File::open(events_path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok).take(20) {
+        let trimmed = line.trim();
+        if !trimmed.contains("\"session.start\"") {
+            continue;
+        }
+        let value = serde_json::from_str::<Value>(trimmed).ok()?;
+        if value.get("type").and_then(Value::as_str) != Some("session.start") {
+            continue;
+        }
+        return value
+            .get("data")
+            .and_then(|data| data.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+    }
+    None
+}
+
+/// Reads one top-level scalar field (`key: value`) from a Copilot `workspace.yaml`.
+fn copilot_workspace_field(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some((name, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim() != key {
+            continue;
+        }
+        let value = raw_value.trim();
+        let unquoted = if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        let unquoted = unquoted.trim();
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_string());
+        }
+    }
+    None
+}
+
+fn scan_copilot_session(dir: &Path) -> Option<SessionSummary> {
+    let events_path = dir.join("events.jsonl");
+    let meta = fs::metadata(&events_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let workspace = fs::read_to_string(dir.join("workspace.yaml")).ok();
+    let workspace = workspace.as_deref();
+    let field = |key: &str| workspace.and_then(|text| copilot_workspace_field(text, key));
+
+    let mut session_id = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut cwd: Option<String> = None;
+    let mut first_user: Option<String> = None;
+    let mut turns = 0u32;
+    let mut last_event_time = 0i64;
+
+    let file = File::open(&events_path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || !(trimmed.contains("\"session.start\"") || trimmed.contains("\"user.message\""))
+        {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let timestamp = value_timestamp_ms(&value);
+        if timestamp > last_event_time {
+            last_event_time = timestamp;
+        }
+        match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            "session.start" => {
+                let Some(data) = value.get("data") else {
+                    continue;
+                };
+                if let Some(id) = data
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    session_id = id.to_string();
+                }
+                if cwd.is_none() {
+                    cwd = data
+                        .get("context")
+                        .and_then(|context| context.get("cwd"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                        .map(normalize_project_path);
+                }
+            }
+            "user.message" => {
+                let Some(text) = value
+                    .get("data")
+                    .and_then(|data| data.get("content"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let cleaned = clean_text(text);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                turns += 1;
+                if first_user.is_none() {
+                    first_user = Some(truncate_summary(&cleaned));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let updated_at = field("updated_at")
+        .and_then(|raw| parse_datetime_ms(&raw))
+        .filter(|time| *time > 0)
+        .unwrap_or_else(|| {
+            if last_event_time > 0 {
+                last_event_time
+            } else {
+                modified_ms(&meta)
+            }
+        });
+    let project_path = field("cwd")
+        .map(|path| normalize_project_path(&path))
+        .or(cwd)
+        .or_else(|| field("git_root").map(|path| normalize_project_path(&path)))
+        .unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
+    let summary = field("name")
+        .map(|name| clean_text(&name))
+        .filter(|name| !name.is_empty())
+        .map(|name| truncate_summary(&name))
+        .or(first_user)
+        .unwrap_or_default();
+
+    Some(SessionSummary {
+        session_id,
+        summary,
+        project_path,
+        updated_at,
+        turn_count: turns,
+        source_path: Some(events_path),
+    })
+}
+
+fn copilot_reasoning_text(data: &Value) -> Option<String> {
+    if let Some(text) = data.get("reasoningText").and_then(Value::as_str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let blocks = data.get("reasoningBlocks").and_then(Value::as_array)?;
+    let joined = blocks
+        .iter()
+        .filter_map(|block| {
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| block.get("content").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Copilot CLI transcripts: `{type, data, timestamp, ...}` records in `events.jsonl`.
+fn parse_copilot_jsonl_detail(path: &Path) -> Result<Vec<RawEvent>, String> {
+    let file = File::open(path).map_err(|err| format!("无法读取会话文件：{err}"))?;
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(data) = value.get("data") else {
+            continue;
+        };
+        if !data.is_object() {
+            continue;
+        }
+        let timestamp = value_timestamp_ms(&value);
+        match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            "user.message" => {
+                if let Some(text) = data.get("content").and_then(Value::as_str) {
+                    let text = clean_text_keep_layout(text);
+                    if !text.is_empty() {
+                        events.push(RawEvent::User { text, timestamp });
+                    }
+                }
+            }
+            "assistant.message" => {
+                if let Some(text) = data
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    events.push(RawEvent::Text {
+                        text: text.to_string(),
+                        timestamp,
+                    });
+                }
+                if let Some(text) = copilot_reasoning_text(data) {
+                    events.push(RawEvent::Reasoning { text, timestamp });
+                }
+                if let Some(requests) = data.get("toolRequests").and_then(Value::as_array) {
+                    for request in requests {
+                        let name = request
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let call_id = request
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let arguments = request.get("arguments").map(json_text).unwrap_or_default();
+                        events.push(RawEvent::ToolCall {
+                            call_id,
+                            name: name.to_string(),
+                            arguments,
+                            timestamp,
+                        });
+                    }
+                }
+            }
+            "tool.execution_complete" => {
+                let call_id = data
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if call_id.is_empty() {
+                    continue;
+                }
+                let text = extract_tool_output(data.get("result"));
+                let status = (data.get("success").and_then(Value::as_bool) == Some(false))
+                    .then(|| "error".to_string());
+                events.push(RawEvent::ToolResult {
+                    call_id,
+                    name: None,
+                    arguments: String::new(),
+                    text,
+                    status,
+                    timestamp,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(events)
 }
 
 // ---------------------------------------------------------------------------
@@ -2979,6 +3327,72 @@ mod tests {
         assert_eq!(tool.arguments.as_deref(), Some(r#"{"Path":"a.ts"}"#));
         assert_eq!(tool.result.as_deref(), Some("file content"));
         assert_eq!(turns[0].events[2].text, "已经处理好了");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_and_parses_copilot_cli_sessions() {
+        let dir = temp_dir("copilot-sessions");
+        let session_dir = dir.join("session-state").join("9cf21e9d-demo");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join("workspace.yaml"),
+            "id: 9cf21e9d-demo\ncwd: D:\\work\\demo\nbranch: feature/demo\nname: sandbox 是什么\nuser_named: false\nsummary_count: 0\ncreated_at: 2026-12-22T11:49:17.464Z\nupdated_at: 2026-12-22T11:49:56.129Z\n",
+        )
+        .unwrap();
+        let events_path = session_dir.join("events.jsonl");
+        let lines = [
+            r#"{"type":"session.start","data":{"sessionId":"9cf21e9d-demo","context":{"cwd":"D:\\work\\demo","branch":"feature/demo"}},"id":"","timestamp":"2026-12-22T11:49:17.493Z","parentId":null}"#,
+            r#"{"type":"user.message","data":{"content":"Copilot 的 sandbox 是什么？","transformedContent":"<current_datetime>2026-12-22T19:49:29.186+08:00</current_datetime>\n\nCopilot 的 sandbox 是什么？"},"timestamp":"2026-12-22T11:49:29.191Z"}"#,
+            r#"{"type":"assistant.message","data":{"content":"我查一下配置。","reasoningText":"先读 workspace 配置","toolRequests":[{"toolCallId":"call_1","name":"view","arguments":{"path":"workspace.yaml"}},{"toolCallId":"call_2","name":"bash","arguments":{"command":"ls"}}]},"timestamp":"2026-12-22T11:49:40.000Z"}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"call_1","toolName":"view","arguments":{"path":"workspace.yaml"}},"timestamp":"2026-12-22T11:49:41.000Z"}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"call_1","success":true,"result":{"content":"id: 9cf21e9d-demo"}},"timestamp":"2026-12-22T11:49:41.100Z"}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"call_2","success":false,"result":{"content":"boom"}},"timestamp":"2026-12-22T11:49:42.000Z"}"#,
+            r#"{"type":"assistant.message","data":{"content":"它是一个沙箱。","toolRequests":[]},"timestamp":"2026-12-22T11:49:50.000Z"}"#,
+            r#"{"type":"user.message","data":{"content":"","transformedContent":"auto continuation"},"timestamp":"2026-12-22T11:49:53.100Z"}"#,
+        ];
+        fs::write(&events_path, lines.join("\n")).unwrap();
+
+        let session = scan_copilot_session(&session_dir).unwrap();
+        assert_eq!(session.session_id, "9cf21e9d-demo");
+        assert_eq!(session.summary, "sandbox 是什么");
+        assert_eq!(session.project_path, normalize_project_path(r"D:\work\demo"));
+        assert_eq!(session.turn_count, 1);
+        assert_eq!(
+            session.updated_at,
+            parse_datetime_ms("2026-12-22T11:49:56.129Z").unwrap()
+        );
+        assert_eq!(session.source_path.as_deref(), Some(events_path.as_path()));
+
+        let turns = build_turns(parse_copilot_jsonl_detail(&events_path).unwrap());
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user_text, "Copilot 的 sandbox 是什么？");
+        assert_eq!(
+            turns[0].user_time,
+            parse_datetime_ms("2026-12-22T11:49:29.191Z").unwrap()
+        );
+        let kinds: Vec<&str> = turns[0].events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["text", "reasoning", "tool", "tool", "text"]);
+        assert_eq!(turns[0].events[0].text, "我查一下配置。");
+        assert_eq!(turns[0].events[1].text, "先读 workspace 配置");
+        assert_eq!(turns[0].events[2].name.as_deref(), Some("view"));
+        assert_eq!(
+            turns[0].events[2].arguments.as_deref(),
+            Some(r#"{"path":"workspace.yaml"}"#)
+        );
+        assert_eq!(turns[0].events[2].result.as_deref(), Some("id: 9cf21e9d-demo"));
+        assert_eq!(turns[0].events[2].status, None);
+        assert_eq!(turns[0].events[3].name.as_deref(), Some("bash"));
+        assert_eq!(turns[0].events[3].result.as_deref(), Some("boom"));
+        assert_eq!(turns[0].events[3].status.as_deref(), Some("error"));
+        assert_eq!(turns[0].events[4].text, "它是一个沙箱。");
+
+        // Session directories holding only lock files are skipped.
+        let empty_dir = dir.join("session-state").join("9cf21e9d-empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::write(empty_dir.join("inuse.1.lock"), "1").unwrap();
+        assert!(scan_copilot_session(&empty_dir).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

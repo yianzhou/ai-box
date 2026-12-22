@@ -9,6 +9,7 @@ export type ConfigCategoryKind =
   | "rules"
   | "memory"
   | "skills"
+  | "agents"
   | "mcp"
   | "plugins"
   | "settings";

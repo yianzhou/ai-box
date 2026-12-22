@@ -95,6 +95,12 @@ const AGENTS: &[AgentSpec] = &[
         npm_packages: &[],
     },
     AgentSpec {
+        id: "github-copilot",
+        name: "GitHub Copilot",
+        commands: &["copilot"],
+        npm_packages: &["@github/copilot"],
+    },
+    AgentSpec {
         id: "workbuddy",
         name: "WorkBuddy",
         commands: &[],
@@ -533,6 +539,32 @@ fn push_known_candidates(spec: &AgentSpec, out: &mut Vec<PathBuf>) {
                 );
             }
         }
+        "github-copilot" => {
+            if let Some(app_data) = &app_data {
+                out.push(app_data.join("npm").join("copilot.cmd"));
+                out.push(
+                    app_data
+                        .join("npm")
+                        .join("node_modules")
+                        .join("@github")
+                        .join("copilot"),
+                );
+            }
+            if let Some(local) = &local_app_data {
+                out.push(
+                    local
+                        .join("Programs")
+                        .join("Microsoft VS Code")
+                        .join("bin")
+                        .join("copilot-shim")
+                        .join("copilot.exe"),
+                );
+            }
+            if let Some(home) = &home {
+                out.push(home.join(".local").join("bin").join("copilot.exe"));
+                out.push(home.join(".local").join("bin").join("copilot.cmd"));
+            }
+        }
         _ => {}
     }
 }
@@ -602,6 +634,22 @@ fn push_known_candidates(spec: &AgentSpec, out: &mut Vec<PathBuf>) {
             if let Some(home) = &home {
                 out.push(home.join("Applications").join("DeepSeek Harness.app"));
             }
+        }
+        "github-copilot" => {
+            if let Some(home) = &home {
+                out.push(home.join(".local").join("bin").join("copilot"));
+                out.push(
+                    home.join(".npm-global")
+                        .join("lib")
+                        .join("node_modules")
+                        .join("@github")
+                        .join("copilot"),
+                );
+            }
+            out.push(PathBuf::from("/opt/homebrew/bin/copilot"));
+            out.push(PathBuf::from("/usr/local/bin/copilot"));
+            out.push(PathBuf::from("/opt/homebrew/lib/node_modules/@github/copilot"));
+            out.push(PathBuf::from("/usr/local/lib/node_modules/@github/copilot"));
         }
         _ => {}
     }
@@ -713,6 +761,7 @@ fn config_categories(spec: &AgentSpec) -> Vec<ConfigCategory> {
         "antigravity" => antigravity_config_plan(false),
         "antigravity-cli" => antigravity_config_plan(true),
         "deepseek-harness" => deepseek_harness_config_plan(),
+        "github-copilot" => copilot_config_plan(),
         "workbuddy" => workbuddy_config_plan(),
         _ => Vec::new(),
     };
@@ -941,6 +990,63 @@ fn deepseek_harness_config_plan() -> Vec<CategoryPlan> {
     ]
 }
 
+fn copilot_config_plan() -> Vec<CategoryPlan> {
+    let Some(root) = copilot_home() else {
+        return Vec::new();
+    };
+    let Some(user_home) = home_dir() else {
+        return Vec::new();
+    };
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "全局规则",
+            entries: vec![EntryPlan::file(root.join("copilot-instructions.md"))],
+        },
+        CategoryPlan {
+            kind: "rules",
+            label: "Rules",
+            entries: vec![EntryPlan::dir(root.join("instructions"))],
+        },
+        CategoryPlan {
+            kind: "agents",
+            label: "Agents",
+            entries: vec![EntryPlan::dir(root.join("agents"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![
+                EntryPlan::dir(root.join("skills")),
+                EntryPlan::dir(user_home.join(".agents").join("skills")),
+            ],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![EntryPlan::json_mcp(root.join("mcp-config.json"))],
+        },
+        CategoryPlan {
+            kind: "plugins",
+            label: "插件",
+            entries: vec![
+                EntryPlan::dir(root.join("installed-plugins")),
+                EntryPlan::dir(root.join("extensions")),
+            ],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![
+                EntryPlan::file(root.join("settings.json")),
+                EntryPlan::file(root.join("providers.json")),
+                EntryPlan::file(root.join("permissions-config.json")),
+                EntryPlan::file(root.join("lsp-config.json")),
+            ],
+        },
+    ]
+}
+
 fn workbuddy_config_plan() -> Vec<CategoryPlan> {
     let Some(user_home) = home_dir() else {
         return Vec::new();
@@ -983,6 +1089,7 @@ fn project_config_categories(spec: &AgentSpec, root: &Path) -> Vec<ConfigCategor
         "antigravity" => antigravity_project_plan(root, false),
         "antigravity-cli" => antigravity_project_plan(root, true),
         "deepseek-harness" => deepseek_harness_project_plan(root),
+        "github-copilot" => copilot_project_plan(root),
         "workbuddy" => workbuddy_project_plan(root),
         _ => Vec::new(),
     };
@@ -1155,6 +1262,55 @@ fn codebuddy_project_plan(root: &Path) -> Vec<CategoryPlan> {
             kind: "settings",
             label: "设置",
             entries: vec![EntryPlan::file(dir.join("settings.json"))],
+        },
+    ]
+}
+
+fn copilot_project_plan(root: &Path) -> Vec<CategoryPlan> {
+    let github = root.join(".github");
+    let agents_dir = root.join(".agents");
+    vec![
+        CategoryPlan {
+            kind: "global-rules",
+            label: "项目规则",
+            entries: vec![
+                EntryPlan::file(github.join("copilot-instructions.md")),
+                EntryPlan::file(root.join("AGENTS.md")),
+            ],
+        },
+        CategoryPlan {
+            kind: "rules",
+            label: "Rules",
+            entries: vec![EntryPlan::dir(github.join("instructions"))],
+        },
+        CategoryPlan {
+            kind: "agents",
+            label: "Agents",
+            entries: vec![EntryPlan::dir(github.join("agents"))],
+        },
+        CategoryPlan {
+            kind: "skills",
+            label: "Skills",
+            entries: vec![
+                EntryPlan::dir(github.join("skills")),
+                EntryPlan::dir(agents_dir.join("skills")),
+            ],
+        },
+        CategoryPlan {
+            kind: "mcp",
+            label: "MCP",
+            entries: vec![
+                EntryPlan::json_mcp(root.join(".mcp.json")),
+                EntryPlan::json_mcp(github.join("mcp.json")),
+            ],
+        },
+        CategoryPlan {
+            kind: "settings",
+            label: "设置",
+            entries: vec![
+                EntryPlan::file(github.join("copilot").join("settings.json")),
+                EntryPlan::file(github.join("copilot").join("settings.local.json")),
+            ],
         },
     ]
 }
@@ -1507,6 +1663,10 @@ pub(crate) fn agents_home() -> Option<PathBuf> {
     non_empty_env_path("DSH_AGENTS_HOME").or_else(|| home_dir().map(|home| home.join(".agents")))
 }
 
+pub(crate) fn copilot_home() -> Option<PathBuf> {
+    non_empty_env_path("COPILOT_HOME").or_else(|| home_dir().map(|home| home.join(".copilot")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1563,6 +1723,7 @@ mod tests {
                 "codebuddy",
                 "codex",
                 "deepseek-harness",
+                "github-copilot",
                 "workbuddy"
             ]
         );
@@ -1579,11 +1740,12 @@ mod tests {
 
     #[test]
     fn config_categories_follow_fixed_order_with_existing_paths() {
-        const ORDER: [(&str, &str); 7] = [
+        const ORDER: [(&str, &str); 8] = [
             ("global-rules", "全局规则"),
             ("rules", "Rules"),
             ("memory", "记忆"),
             ("skills", "Skills"),
+            ("agents", "Agents"),
             ("mcp", "MCP"),
             ("plugins", "插件"),
             ("settings", "设置"),
@@ -1622,13 +1784,19 @@ mod tests {
         fs::create_dir_all(root.join(".workbuddy").join("memory")).unwrap();
         fs::create_dir_all(root.join(".agents").join("plugins").join("demo-plugin")).unwrap();
         fs::create_dir_all(root.join(".dsh").join("skills").join("dsh-skill")).unwrap();
+        fs::create_dir_all(root.join(".github").join("instructions")).unwrap();
+        fs::create_dir_all(root.join(".github").join("agents")).unwrap();
+        fs::create_dir_all(root.join(".github").join("skills").join("copilot-skill")).unwrap();
         fs::write(root.join("AGENTS.md"), "# rules\n").unwrap();
         fs::write(root.join("CLAUDE.md"), "# rules\n").unwrap();
+        fs::write(root.join(".github").join("copilot-instructions.md"), "# rules\n").unwrap();
+        fs::write(root.join(".github").join("agents").join("reviewer.agent.md"), "x").unwrap();
+        fs::write(root.join(".github").join("instructions").join("style.instructions.md"), "x").unwrap();
         fs::write(root.join(".codebuddy").join("rules").join("style.md"), "x").unwrap();
         fs::write(root.join(".workbuddy").join("memory").join("2026-01-01.md"), "x").unwrap();
         fs::write(
             root.join(".mcp.json"),
-            r#"{"mcpServers":{"alpha":{"command":"a"}}}"#,
+            r#"{"mcpServers":{"alpha":{"command":"a"},"beta":{"command":"b"}}}"#,
         )
         .unwrap();
 
@@ -1636,7 +1804,7 @@ mod tests {
         let claude_kinds: Vec<&str> = claude.iter().map(|c| c.kind.as_str()).collect();
         assert_eq!(claude_kinds, ["global-rules", "skills", "mcp"]);
         assert_eq!(claude[1].entries[0].items, ["demo-skill"]);
-        assert_eq!(claude[2].entries[0].items, ["alpha"]);
+        assert_eq!(claude[2].entries[0].items, ["alpha", "beta"]);
 
         let codebuddy = inspect_project_config("codebuddy".to_string(), clean_path(&root)).unwrap();
         assert_eq!(codebuddy[0].label, "Rules");
@@ -1658,6 +1826,21 @@ mod tests {
         assert_eq!(harness_kinds, ["global-rules", "skills"]);
         assert_eq!(harness[0].entries[0].path, clean_path(&root.join("AGENTS.md")));
         assert_eq!(harness[1].entries[0].items, ["dsh-skill"]);
+
+        let copilot = inspect_project_config("github-copilot".to_string(), clean_path(&root)).unwrap();
+        let copilot_kinds: Vec<&str> = copilot.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(
+            copilot_kinds,
+            ["global-rules", "rules", "agents", "skills", "mcp"]
+        );
+        assert_eq!(
+            copilot[0].entries[0].path,
+            clean_path(&root.join(".github").join("copilot-instructions.md"))
+        );
+        assert_eq!(copilot[1].entries[0].items, ["style.instructions.md"]);
+        assert_eq!(copilot[2].entries[0].items, ["reviewer.agent.md"]);
+        assert_eq!(copilot[3].entries[0].items, ["copilot-skill"]);
+        assert_eq!(copilot[4].entries[0].items, ["alpha", "beta"]);
 
         assert!(inspect_project_config("claude-code".to_string(), clean_path(&root.join("missing"))).is_err());
         assert!(inspect_project_config("unknown".to_string(), clean_path(&root)).is_err());
