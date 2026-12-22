@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
@@ -66,6 +66,7 @@ const projectLocationCount = computed(
 const expandedProjects = ref<Record<string, boolean>>({});
 const visibleCounts = ref<Record<string, number>>({});
 const copiedSessionId = ref<string | null>(null);
+const pathMenu = ref<{ x: number; y: number; path: string } | null>(null);
 const activeSession = ref<{
   agentId: string;
   session: SessionSummary;
@@ -87,6 +88,7 @@ watch(
     visibleCounts.value = {};
     copiedSessionId.value = null;
     activeSession.value = null;
+    pathMenu.value = null;
   },
 );
 
@@ -97,7 +99,18 @@ watch(
   },
 );
 
+function closePathMenu() {
+  pathMenu.value = null;
+}
+
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape") closePathMenu();
+}
+
+onMounted(() => window.addEventListener("keydown", onWindowKeydown));
+
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onWindowKeydown);
   if (copiedTimer) window.clearTimeout(copiedTimer);
 });
 
@@ -149,15 +162,15 @@ function formatSessionTimeFull(ms: number): string {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString("zh-CN");
 }
 
-async function copySessionId(sessionId: string) {
+async function copyText(text: string) {
   try {
     if (!navigator.clipboard?.writeText) {
       throw new Error("clipboard unavailable");
     }
-    await navigator.clipboard.writeText(sessionId);
+    await navigator.clipboard.writeText(text);
   } catch {
     const textarea = document.createElement("textarea");
-    textarea.value = sessionId;
+    textarea.value = text;
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
     document.body.appendChild(textarea);
@@ -165,10 +178,14 @@ async function copySessionId(sessionId: string) {
     try {
       document.execCommand("copy");
     } catch (err) {
-      console.error("无法复制会话 ID：", err);
+      console.error("无法复制文本：", err);
     }
     document.body.removeChild(textarea);
   }
+}
+
+async function copySessionId(sessionId: string) {
+  await copyText(sessionId);
   copiedSessionId.value = sessionId;
   if (copiedTimer) window.clearTimeout(copiedTimer);
   copiedTimer = window.setTimeout(() => {
@@ -216,6 +233,24 @@ function configEntryTitle(entry: ConfigEntry): string {
     : `打开文件：${entry.path}`;
 }
 
+function openPathMenu(event: MouseEvent) {
+  const path = (event.target as HTMLElement | null)
+    ?.closest<HTMLElement>("[data-path]")?.dataset.path;
+  if (!path) return;
+  event.preventDefault();
+  pathMenu.value = {
+    x: Math.min(event.clientX, window.innerWidth - 112),
+    y: Math.min(event.clientY, window.innerHeight - 48),
+    path,
+  };
+}
+
+async function copyPath() {
+  if (!pathMenu.value) return;
+  await copyText(pathMenu.value.path);
+  closePathMenu();
+}
+
 function openSessionDetail(session: SessionSummary) {
   if (!props.agent) return;
   activeSession.value = { agentId: props.agent.id, session };
@@ -227,7 +262,7 @@ function closeSessionDetail() {
 </script>
 
 <template>
-  <div class="detail">
+  <div class="detail" @contextmenu="openPathMenu">
     <header class="detail-top">
       <span class="detail-caption">Agent 详情</span>
       <button
@@ -312,6 +347,7 @@ function closeSessionDetail() {
               <button
                 type="button"
                 class="install-path-btn"
+                :data-path="installation.installDir"
                 :title="`在资源管理器中显示：${installation.installDir}`"
                 @click="revealLocation(installation.installDir)"
               >
@@ -331,6 +367,7 @@ function closeSessionDetail() {
                 <button
                   type="button"
                   class="meta-link-btn"
+                  :data-path="installation.executablePath"
                   :title="`在资源管理器中显示：${installation.executablePath}`"
                   @click="revealLocation(installation.executablePath)"
                 >
@@ -402,6 +439,7 @@ function closeSessionDetail() {
                 <button
                   type="button"
                   class="config-path-btn"
+                  :data-path="entry.path"
                   :title="configEntryTitle(entry)"
                   @click="openConfigEntry(entry)"
                 >
@@ -449,6 +487,7 @@ function closeSessionDetail() {
                       v-if="entry.kind === 'dir'"
                       type="button"
                       class="config-item config-item-btn"
+                      :data-path="joinPath(entry.path, item)"
                       :title="`打开：${joinPath(entry.path, item)}`"
                       @click="openConfigItem(entry, item)"
                     >
@@ -505,6 +544,7 @@ function closeSessionDetail() {
             <button
               type="button"
               class="config-path-btn project-path-btn"
+              :data-path="projectPath"
               :title="`在资源管理器中显示：${projectPath}`"
               @click="revealLocation(projectPath)"
             >
@@ -559,6 +599,7 @@ function closeSessionDetail() {
                   <button
                     type="button"
                     class="config-path-btn"
+                    :data-path="entry.path"
                     :title="configEntryTitle(entry)"
                     @click="openConfigEntry(entry)"
                   >
@@ -606,6 +647,7 @@ function closeSessionDetail() {
                         v-if="entry.kind === 'dir'"
                         type="button"
                         class="config-item config-item-btn"
+                        :data-path="joinPath(entry.path, item)"
                         :title="`打开：${joinPath(entry.path, item)}`"
                         @click="openConfigItem(entry, item)"
                       >
@@ -720,6 +762,7 @@ function closeSessionDetail() {
             <button
               type="button"
               class="session-group-head"
+              :data-path="group.projectPath"
               :aria-expanded="isProjectExpanded(group.projectPath)"
               @click="toggleProject(group.projectPath)"
             >
@@ -828,6 +871,25 @@ function closeSessionDetail() {
 
     <div v-else class="state">
       <p>请选择左侧的 Agent 查看本机详情</p>
+    </div>
+
+    <div
+      v-if="pathMenu"
+      class="path-menu-layer"
+      @pointerdown="closePathMenu"
+      @contextmenu.prevent="closePathMenu"
+      @wheel.prevent
+    >
+      <div
+        class="path-menu"
+        role="menu"
+        :style="{ left: `${pathMenu.x}px`, top: `${pathMenu.y}px` }"
+        @pointerdown.stop
+      >
+        <button type="button" class="path-menu-item" role="menuitem" @click="copyPath">
+          复制路径
+        </button>
+      </div>
     </div>
 
     <SessionDetailModal
@@ -1612,6 +1674,40 @@ function closeSessionDetail() {
 .session-more-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+.path-menu-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+}
+
+.path-menu {
+  position: fixed;
+  min-width: 96px;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(16, 24, 40, 0.16);
+}
+
+.path-menu-item {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.path-menu-item:hover,
+.path-menu-item:focus-visible {
+  background: var(--selected);
+  color: var(--accent);
+  outline: none;
 }
 
 @keyframes spin {
