@@ -1,6 +1,6 @@
 export interface AgentInstallation {
   installDir: string;
-  source: "path" | "known";
+  source: "path" | "known" | "appx";
   executablePath: string | null;
 }
 

@@ -44,7 +44,9 @@ const visual = computed(() =>
 const busy = computed(() => props.initialLoading || props.refreshing);
 
 function sourceLabel(source: AgentInstallation["source"]): string {
-  return source === "path" ? "通过 PATH 检测到" : "在常见安装位置检测到";
+  if (source === "path") return "通过 PATH 检测到";
+  if (source === "appx") return "桌面应用（MSIX 包）";
+  return "在常见安装位置检测到";
 }
 
 const configLocationCount = computed(

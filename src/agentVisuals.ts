@@ -24,7 +24,7 @@ const AGENT_VISUALS: Record<string, AgentVisual> = {
     badge: "linear-gradient(135deg, #4ade80, #16a34a)",
   },
   codex: {
-    monogram: "Cx",
+    monogram: "GPT",
     badge: "linear-gradient(135deg, #16b8a6, #0e8f80)",
   },
   "deepseek-harness": {
